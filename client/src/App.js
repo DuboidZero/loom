@@ -1,11 +1,13 @@
 import React, { useMemo, useState, useEffect, useRef, useCallback } from "react";
-import { Canvas } from "@react-three/fiber";
+import { Canvas, useThree } from "@react-three/fiber";
 import { CameraControls, Text, PerspectiveCamera, Line, Float, ContactShadows, Billboard, Html } from "@react-three/drei";
 import { invoke } from "@tauri-apps/api/core";
 import { save, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { applyFilters, DEFAULT_FILTER_STATE } from "./filters";
-import OllamaInstaller from './OllamaInstaller';
+import { createLayout, layoutCallGraph, uniqueNodes } from "./graphData";
+import { HIDDEN_BY_DEFAULT, LANGUAGES, NODE_TYPES, extensionOf, isCallable, isSymbol } from "./nodeTypes";
+import OllamaInstaller, { checkOllamaInstalled } from './OllamaInstaller';
 import GitInstaller from './GitInstaller';
 import WelcomeScreen, { saveRecentWorkspace } from './WelcomeScreen';
 import Sidebar from './Sidebar';
@@ -14,6 +16,8 @@ import logo from './logo.png';
 import BottomDock from './BottomDock';
 
 const LAST_WORKSPACE_KEY = 'loom_last_workspace';
+const OLLAMA_OFFLINE = 'Ollama is not running'; // how the backend says so
+const CALL_PANEL_WIDTH = 'min(400px, 50%)';
 
 function isGithubRepositoryUrl(value) {
   const raw = (value || '').trim();
@@ -243,8 +247,33 @@ const API = "http://127.0.0.1:8000";
  * - Resetting view when selection clears
  * - Constraining zoom levels based on graph size
  */
-function CameraHandler({ selected, layout, sphereRadius, focusSignal, dockOpen }) {
+/**
+ * How far up and back to look down on a flat group of nodes so that it fits,
+ * labels included. Sizes are measured from the middle of the group.
+ */
+function framingOffset(halfWidth, halfDepth, aspect) {
+  const halfView = Math.tan((35 / 2) * (Math.PI / 180));  // cameras use fov 35
+  const fit = Math.max((halfWidth + 6) / aspect, (halfDepth + 6) * 0.75) / halfView;
+  const distance = Math.max(fit + halfDepth * 0.5, 50);
+  return [distance * 0.66, distance * 0.75];
+}
+
+function CallGraphCamera({ width, depth }) {
   const controls = useRef();
+  const aspect = useThree(state => state.size.width / state.size.height);
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      const [up, back] = framingOffset(width / 2 + 8, depth / 2, aspect);
+      controls.current?.setLookAt(0, up, depth / 2 + back, 0, 0, depth / 2, true);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [width, depth, aspect]);
+  return <CameraControls ref={controls} makeDefault minDistance={10} maxDistance={1000} />;
+}
+
+function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, dockOpen }) {
+  const controls = useRef();
+  const aspect = useThree(state => state.size.width / state.size.height);
   useEffect(() => {
     // Defer via rAF: ensures CameraControls ref is populated after Three.js
     // has committed the scene. Without this, the ref is null on first mount
@@ -253,8 +282,11 @@ function CameraHandler({ selected, layout, sphereRadius, focusSignal, dockOpen }
     const rafId = requestAnimationFrame(() => {
       if (selected && layout[selected.id]) {
         const [x, y, z] = layout[selected.id];
-        const zOffset = dockOpen ? 15 : 50;
-        const yOffset = dockOpen ? 2 : 10;
+        let zOffset = dockOpen ? 15 : 50;
+        let yOffset = dockOpen ? 2 : 10;
+        if (reach > 0) {
+          [yOffset, zOffset] = framingOffset(reach, reach, aspect);
+        }
         controls.current?.setLookAt(x, y + yOffset, z + zOffset, x, y, z, true);
       } else if (!selected) {
         // Only zoom out when selection is explicitly cleared, not on signal
@@ -266,7 +298,7 @@ function CameraHandler({ selected, layout, sphereRadius, focusSignal, dockOpen }
     return () => cancelAnimationFrame(rafId);
   // focusSignal forces re-fire even when `selected` is the same object,
   // e.g. when "View in Main Graph" is clicked for an already-selected node.
-  }, [selected, layout, sphereRadius, focusSignal, dockOpen]);
+  }, [selected, layout, reach, aspect, sphereRadius, focusSignal, dockOpen]);
   return <CameraControls ref={controls} makeDefault minDistance={10} maxDistance={sphereRadius * 10} />;
 }
 
@@ -308,6 +340,9 @@ export default function App() {
   const [chatMessages, setChatMessages] = useState([]);   // [{role, content}]
   const [chatInput, setChatInput]       = useState('');
   const [chatLoading, setChatLoading]   = useState(false);
+  // Why the assistant cannot answer: { status, pending }, where `pending` is
+  // the question to answer once Ollama runs
+  const [ollamaNotice, setOllamaNotice] = useState(null);
   // Tracks the node that was active when the most recent chat message was sent.
   // When this differs from `selected`, the context-switched banner appears.
   const [chatContextNode, setChatContextNode] = useState(null);
@@ -326,6 +361,9 @@ export default function App() {
   // Buffer for incremental streaming: accumulates incoming nodes/links between
   // 250ms flush ticks so the 3D layout only recalculates ~4 times per second.
   const streamBufferRef = useRef({ nodes: [], links: [] });
+  // Raised whenever the workspace changes, so a slow scan cannot fill the
+  // graph after it was closed or replaced
+  const scanIdRef = useRef(0);
   const [scanProgress, setScanProgress] = useState({ files: 0, total: 0, phase: '' });
 
   // Derived workspace display name — memoised so the regex+split doesn't run on every render
@@ -338,11 +376,11 @@ export default function App() {
   const [selected, setSelected] = useState(null);
   const abortRef = useRef(null); // Cancels in-flight AI analysis fetch when a new node is clicked
   const [details, setDetails] = useState("");
-  const [search, setSearch] = useState("");
 
   // --- Filtering State (Main Graph) ---
   const [hiddenLangs, setHiddenLangs] = useState(new Set());
-  const [hiddenTypes, setHiddenTypes] = useState(new Set());
+  const [hiddenTypes, setHiddenTypes] = useState(new Set(HIDDEN_BY_DEFAULT));
+  const [showRelationships, setShowRelationships] = useState(true);
   const [showFilterMenu, setShowFilterMenu] = useState(false);
 
   // --- Export & Selection State ---
@@ -447,7 +485,7 @@ export default function App() {
   const openSource = useCallback(async (node) => {
     if (!node) return;
     let language = 'javascript';
-    if (node.type === 'function' || node.type === 'class') {
+    if (isSymbol(node)) {
       const ext = node.id.split(':')[1]?.split('.').pop() || '';
       language = ext === 'py' ? 'python' : ext === 'ts' || ext === 'tsx' ? 'typescript' : 'javascript';
     } else if (node.type === 'file') {
@@ -550,62 +588,106 @@ export default function App() {
     const newMessages = [...chatMessages, { role: 'user', content: msg }];
     setChatMessages(newMessages);
     setChatInput('');
+    await requestAnswer(newMessages, context);
+  };
+
+  /** Streams the answer to the last message into the chat. */
+  const requestAnswer = async (messages, context) => {
+    setOllamaNotice(null);
     setChatLoading(true);
+    let answer = '';
+    const showAnswer = (content) => setChatMessages([...messages, { role: 'assistant', content }]);
 
     try {
       const res = await fetch(`${API}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: newMessages,
-          context
-        })
+        body: JSON.stringify({ messages, context })
       });
-
       if (!res.ok) throw new Error(`Server returned ${res.status}`);
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
-      let assistantMsg = '';
-
-      setChatMessages(prev => [...prev, { role: 'assistant', content: '' }]);
-
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop();
-
         for (const line of lines) {
           if (!line.startsWith('data: ')) continue;
-          try {
-            const evt = JSON.parse(line.slice(6));
-            if (evt.error) throw new Error(evt.error);
-            if (evt.content) {
-              assistantMsg += evt.content;
-              // Spread a new object to avoid mutating the existing message in-place
-              setChatMessages(prev => {
-                const updated = [...prev];
-                updated[updated.length - 1] = {
-                  ...updated[updated.length - 1],
-                  content: assistantMsg
-                };
-                return updated;
-              });
-            }
-          } catch (e) {
-            console.error('SSE Error:', e);
+          const evt = JSON.parse(line.slice(6));
+          if (evt.error) throw new Error(evt.error);
+          if (evt.content) {
+            answer += evt.content;
+            showAnswer(answer);
           }
         }
       }
     } catch (e) {
-      setChatMessages(prev => [...prev, { role: 'assistant', content: `**Error:** ${e.message}` }]);
+      if (e.message.includes(OLLAMA_OFFLINE)) {
+        setOllamaNotice({ status: await whyOllamaIsOffline(), pending: { messages, context } });
+      } else if (/model .*not found/i.test(e.message)) {
+        setOllamaNotice({ status: 'no-model', pending: null });
+      } else {
+        showAnswer(`${answer}${answer && '\n\n'}**Error:** ${e.message}`);
+      }
     } finally {
       setChatLoading(false);
     }
+  };
+
+  const whyOllamaIsOffline = async () => {
+    // A server on another computer cannot be started or checked from here
+    if (!/\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/.test(config.ollamaHost || '//localhost')) return 'unreachable';
+    return (await checkOllamaInstalled()) ? 'stopped' : 'missing';
+  };
+
+  const isOllamaRunning = async () => {
+    try {
+      return (await (await fetch(`${API}/ollama-status`)).json()).running;
+    } catch {
+      return false;
+    }
+  };
+
+  // Say what is wrong as soon as the assistant is opened, not after a question
+  useEffect(() => {
+    if (!dockOpen || dockTab !== 'chat') return;
+    let closed = false;
+    (async () => {
+      const running = await isOllamaRunning();
+      const status = running ? null : await whyOllamaIsOffline();
+      if (closed) return;
+      setOllamaNotice(prev => {
+        if (prev?.status === 'starting') return prev;
+        return status && { status, pending: prev?.pending ?? null };
+      });
+    })();
+    return () => { closed = true; };
+  }, [dockOpen, dockTab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Starts Ollama from the chat, then answers the question that needed it. */
+  const startOllamaFromChat = async () => {
+    const pending = ollamaNotice?.pending;
+    setOllamaNotice({ status: 'starting', pending });
+    try {
+      await invoke("run_ollama_serve");
+      for (let tries = 0; tries < 30 && !(await isOllamaRunning()); tries++) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+    } catch (e) {
+      console.error('Failed to start Ollama:', e);
+    }
+    if (!(await isOllamaRunning())) {
+      setOllamaNotice({ status: 'failed', pending });
+      return;
+    }
+    // The side panel gave up on its analysis for the same reason
+    if (selected && details.includes('OLLAMA_OFFLINE')) inspectNode(selected);
+    if (pending) await requestAnswer(pending.messages, pending.context);
+    else setOllamaNotice({ status: 'ready', pending: null });
   };
 
   // Consolidated keyboard handler
@@ -683,7 +765,7 @@ export default function App() {
               let mainNode = nodes.find(n => n.id === targetId);
               if (!mainNode && targetName) {
                 mainNode = nodes.find(
-                  n => n.label === targetName && (n.type === 'function' || n.type === 'class')
+                  n => n.label === targetName && isCallable(n)
                 );
               }
               if (mainNode) {
@@ -700,16 +782,11 @@ export default function App() {
           if (!inspectorCollapsed) {
             setInspectorCollapsed(true);
           } else if (selected) {
-            if (['function', 'class', 'interface', 'struct'].includes(selected.type)) {
-              const parts = selected.id?.split(':');
-              if (parts && parts.length >= 2) {
-                const filePath = parts[1];
-                const parentFile = nodes.find(n => n.type === 'file' && n.id?.includes(filePath));
-                if (parentFile) {
-                  setSelected(parentFile);
-                  return;
-                }
-              }
+            // Step out one level: method -> class -> file -> overview
+            const parent = isSymbol(selected) && nodes.find(n => n.id === selected.parent);
+            if (parent) {
+              setSelected(parent);
+              return;
             }
             setSelected(null);
           }
@@ -792,22 +869,6 @@ export default function App() {
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup',   onUp);
   }, [rightWidth]);
-
-  const handleClearAll = async () => {
-    setLoading(true);
-    try {
-      await fetch(`${API}/clear-cache`, { method: "POST" });
-      setNodes([]);
-      setLinks([]);
-      setRepoPath("");
-      setSelected(null);
-      setDetails("");
-      alert("Canvas and Cache cleared.");
-    } catch (e) {
-      alert("Clear failed: " + e.message);
-    }
-    setLoading(false);
-  };
 
   /**
    * Initiates a repository scan.
@@ -1053,7 +1114,8 @@ export default function App() {
         positions = {};
         Object.entries(layoutPositions).forEach(([id, pos]) => {
           if (pos) {
-            positions[id] = [pos[0] * 5, pos[1] * 5]; // 5x scale for large graphs
+            // Members lie flat around their parent; files are on a sphere
+            positions[id] = [pos[0] * 5, (selected ? pos[2] : pos[1]) * 5]; // 5x scale for large graphs
           }
         });
       }
@@ -1252,7 +1314,7 @@ export default function App() {
       : repoPath.replace(/\\/g, "/") + "/" + (node.id.split(':')[1] || node.label);
 
     setDetails("SCANNING...\n");
-    if (["function", "class", "interface", "struct"].includes(node.type)) {
+    if (isSymbol(node)) {
       try {
         const res = await fetch(`${API}/get-details`, {
           method: "POST",
@@ -1295,7 +1357,7 @@ export default function App() {
             try {
               const evt = JSON.parse(line.slice(6));
               if (evt.error) {
-                setDetails(evt.error.includes("Ollama is not running")
+                setDetails(evt.error.includes(OLLAMA_OFFLINE)
                   ? "SYSTEM ERROR: OLLAMA_OFFLINE\n\nPlease ensure Ollama is running on your system."
                   : "SCAN FAILED: " + evt.error
                 );
@@ -1351,6 +1413,8 @@ export default function App() {
         alert("Error fetching graph: " + data.error);
       } else {
         setCallersGraphData(data);
+        // The returned node also has its file, depth and source
+        setInspectorNode(data.nodes.find(n => n.id === node.id) || node);
         setView("callers"); // Switch to callers view on success
       }
     } catch (e) {
@@ -1399,112 +1463,20 @@ export default function App() {
 
 
 
-  const layout = useMemo(() => {
-    const pos = {};
-    const files = nodes.filter(n => n.type === "file");
-    const phi = Math.PI * (3 - Math.sqrt(5));
-
-    const baseRadius = 90;
-    const scaleFactor = Math.max(1, Math.sqrt(files.length / 50));
-    const radius = baseRadius * scaleFactor;
-
-    nodes.forEach((n) => {
-      if (n.type === "root") pos[n.id] = [0, 0, 0];
-      else if (n.type === "file") {
-        const idx = files.indexOf(n);
-        const y = 1 - (idx / (files.length - 1 || 1)) * 2;
-        const radiusAtY = Math.sqrt(1 - y * y);
-        const theta = phi * idx;
-        pos[n.id] = [Math.cos(theta) * radiusAtY * radius, y * radius, Math.sin(theta) * radiusAtY * radius];
-      } else {
-        const parentLink = links.find(l => l.target === n.id && l.type !== "call");
-        const pPos = pos[parentLink?.source] || [0, 0, 0];
-        const siblings = links.filter(l => l.source === parentLink?.source && l.type !== "call");
-        const sIdx = siblings.findIndex(l => l.target === n.id);
-        const baseRingRadius = 25;
-        const ringRadius = (baseRingRadius + (siblings.length * 0.2)) * scaleFactor;
-        const localAngle = (sIdx / (siblings.length || 1)) * Math.PI * 2;
-        pos[n.id] = [pPos[0] + Math.cos(localAngle) * ringRadius, pPos[1], pPos[2] + Math.sin(localAngle) * ringRadius];
-      }
-    });
-    return { positions: pos, sphereRadius: radius };
-  }, [nodes, links]);
-
-  const filteredNodes = useMemo(() => {
-    const getExt = (node) => (node?.type === "file" ? node.label.split('.').pop().toLowerCase() : node?.id.split(':')[1]?.split('.').pop().toLowerCase() || "");
-    const baseNodes = nodes.filter(n =>
-      !hiddenLangs.has(getExt(n)) &&
-      !hiddenTypes.has(n.type) &&
-      n.label.toLowerCase().includes(search.toLowerCase())
-    );
-
-    if (!selected) {
-      return baseNodes.filter(n => n.type === "file" || n.type === "root");
-    }
-
-    const childIds = new Set(links.filter(l => l.source === selected.id).map(l => l.target));
-    return baseNodes.filter(n => n.id === selected.id || childIds.has(n.id));
-  }, [nodes, selected, links, hiddenLangs, hiddenTypes, search]);
-
-  const layoutPositions = layout.positions || {};
-  const sphereRadius = layout.sphereRadius || 90;
-
-  const filteredLinks = useMemo(() => {
-    const visibleIds = new Set(filteredNodes.map(n => n.id));
-    return links.filter(l => visibleIds.has(l.source) && visibleIds.has(l.target));
-  }, [links, filteredNodes]);
-
-  // ---------------------------------------------------------------------------
-  // Colour palettes — must stay in sync with LANG_COLOURS / TYPE_COLOURS
-  // in Sidebar.js. This is the single rendering source for the 3D graph.
-  // ---------------------------------------------------------------------------
-  const langMap = {
-    // ── Web / JS ecosystem ────────────────────────────────────────────────
-    py:    { label: 'PYTHON',      color: '#c2c2c2' },
-    js:    { label: 'JS',          color: '#f7df1e' },
-    jsx:   { label: 'REACT',       color: '#61dafb' },
-    ts:    { label: 'TS',          color: '#007acc' },
-    tsx:   { label: 'TS-REACT',    color: '#3178c6' },
-    // ── Systems languages ─────────────────────────────────────────────────
-    c:     { label: 'C',           color: '#a8b9cc' },
-    h:     { label: 'C HEADER',    color: '#a8b9cc' },
-    cpp:   { label: 'C++',         color: '#f34b7d' },
-    hpp:   { label: 'C++ HEADER',  color: '#f34b7d' },
-    java:  { label: 'JAVA',        color: '#b07219' },
-    cs:    { label: 'C#',          color: '#178600' },
-    rs:    { label: 'RUST',        color: '#dea584' },
-    go:    { label: 'GO',          color: '#00ADD8' },
-    // ── JVM / FP ──────────────────────────────────────────────────────────
-    scala: { label: 'SCALA',       color: '#DC322F' },
-    kt:    { label: 'KOTLIN',      color: '#7F52FF' },
-    kts:   { label: 'KOTLIN SCR',  color: '#7F52FF' },
-    // ── Scripting ─────────────────────────────────────────────────────────
-    rb:    { label: 'RUBY',        color: '#CC342D' },
-    php:   { label: 'PHP',         color: '#777BB4' },
-    lua:   { label: 'LUA',         color: '#2C7EDE' },
-    pl:    { label: 'PERL',        color: '#0298C3' },
-    pm:    { label: 'PERL MOD',    color: '#0298C3' },
-    r:     { label: 'R',           color: '#276DC3' },
-    sh:    { label: 'SHELL',       color: '#89E051' },
-    bash:  { label: 'BASH',        color: '#89E051' },
-    // ── Mobile / modern ───────────────────────────────────────────────────
-    swift: { label: 'SWIFT',       color: '#F05138' },
-    dart:  { label: 'DART',        color: '#00B4AB' },
-    // ── Functional / emerging ─────────────────────────────────────────────
-    ex:    { label: 'ELIXIR',      color: '#6E4A7E' },
-    exs:   { label: 'ELIXIR SCR',  color: '#6E4A7E' },
-    zig:   { label: 'ZIG',         color: '#F7A41D' },
-    // ── Notebooks ─────────────────────────────────────────────────────────
-    ipynb: { label: 'JUPYTER',     color: '#F37726' },
-  };
-
-  const typeMap = {
-    function:  { label: 'FUNCTIONS', color: '#DCDCAA' },  // VSCode golden yellow
-    class:     { label: 'CLASSES',   color: '#4EC9B0' },  // VSCode teal
-    interface: { label: 'CONTRACTS', color: '#C792EA' },  // soft purple
-    struct:    { label: 'STRUCTS',   color: '#56B6C2' },  // steel cyan
-    module:    { label: 'MODULES',   color: '#E5C07B' },  // warm amber
-  };
+  const layout = useMemo(() => createLayout(nodes, hiddenTypes, hiddenLangs), [nodes, hiddenTypes, hiddenLangs]);
+  // Without relationships, nodes that are only there because they are called go too
+  const graphView = useMemo(
+    () => layout.view(selected, showRelationships ? links : []),
+    [layout, selected, links, showRelationships]
+  );
+  const { nodes: filteredNodes, links: filteredLinks, positions: layoutPositions } = graphView;
+  const { sphereRadius } = layout;
+  // Larger groups are seen from further away, so their labels grow with them
+  const labelScale = Math.min(Math.max(graphView.reach / 20, 1), 1.4);
+  const callGraphLayout = useMemo(() => layoutCallGraph(filteredGraph?.nodes || []), [filteredGraph]);
+  // Graphs share their space with the side panels, so nothing hides behind them
+  const inspectorWidth = !selected ? 0 : inspectorCollapsed ? 28 : rightWidth;
+  const callGraphWidth = inspectorNode ? `(100% - ${CALL_PANEL_WIDTH})` : '100%';
 
   const presentLanguages = useMemo(() => {
     const exts = new Set();
@@ -1516,10 +1488,9 @@ export default function App() {
     if (selected?.id === node.id) return "#00ff88";
     if (node.type === "root") return "#ff0000";
     if (node.type === "file") {
-      const ext = node.label.split('.').pop().toLowerCase();
-      return langMap[ext]?.color || "#ffffff";
+      return LANGUAGES[extensionOf(node.label)]?.color || "#ffffff";
     }
-    return typeMap[node.type]?.color || "#888888";
+    return NODE_TYPES[node.type]?.color || "#888888";
   };
 
   // --- Startup Gates ---
@@ -1540,6 +1511,7 @@ export default function App() {
   // triggerScan: reusable scan logic (used by persistence, WelcomeScreen, etc.)
   const triggerScan = useCallback(async (path) => {
     if (!path) return;
+    const scanId = ++scanIdRef.current;
     setLoading(true);
     setSelected(null);
     setSelectedNodes(new Set());
@@ -1555,8 +1527,9 @@ export default function App() {
     try {
       const res = await fetch(endpoint);
       const data = await res.json();
+      if (scanId !== scanIdRef.current) return;
       if (data.error) throw new Error(data.error);
-      setNodes(data.nodes || []);
+      setNodes(uniqueNodes(data.nodes || []));
       setLinks(data.links || []);
       // Persist
       setRepoPath(path);
@@ -1566,7 +1539,10 @@ export default function App() {
       if (!isGithubRepositoryUrl(path)) {
         fetchGitStatus(cleanPath);
       }
-    } catch (e) { alert('Error: ' + e.message); }
+    } catch (e) {
+      if (scanId !== scanIdRef.current) return;
+      alert('Error: ' + e.message);
+    }
     setLoading(false);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1582,10 +1558,12 @@ export default function App() {
 
   // Close workspace
   const handleCloseWorkspace = useCallback(async () => {
+    const scanId = ++scanIdRef.current;
     setLoading(true);
     try {
-      await fetch(`${API}/clear-cache`, { method: 'POST' });
+      await fetch(`${API}/close-workspace`, { method: 'POST' });
     } catch { }
+    if (scanId !== scanIdRef.current) return;
     setNodes([]);
     setLinks([]);
     setRepoPath('');
@@ -1649,6 +1627,12 @@ export default function App() {
                   inspectNode(node);
                 }
               }}
+              hiddenLangs={hiddenLangs}
+              onHiddenLangsChange={setHiddenLangs}
+              hiddenTypes={hiddenTypes}
+              onHiddenTypesChange={setHiddenTypes}
+              showRelationships={showRelationships}
+              onShowRelationshipsChange={setShowRelationships}
               workspaceName={workspaceName}
               collapsed={sidebarCollapsed}
               onToggleCollapse={() => setSidebarCollapsed(c => !c)}
@@ -1674,7 +1658,7 @@ export default function App() {
             <div style={{
               position: 'absolute', top: 6, left: '50%', transform: 'translateX(-50%)',
               fontSize: '11px', fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)',
-              background: 'var(--bg-primary)', padding: '2px 10px', borderRadius: 2,
+              background: 'var(--bg-primary)', padding: '2px var(--space-md)', borderRadius: 2,
               border: '1px solid var(--border-default)', zIndex: 600, whiteSpace: 'nowrap',
               pointerEvents: 'none'
             }}>
@@ -1743,31 +1727,31 @@ export default function App() {
 
                   <div style={styles.formGroup}>
                     <label style={styles.label}>KEYBOARD SHORTCUTS</label>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 60px', gap: '8px', alignItems: 'center' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 60px', gap: 'var(--space-sm)', alignItems: 'center' }}>
                       <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Forward Graph</span>
                       <input
-                        style={{ ...styles.settingsInput, textAlign: 'center', padding: '4px' }}
+                        style={{ ...styles.settingsInput, textAlign: 'center', padding: 'var(--space-xs)' }}
                         value={keybinds.forward}
                         maxLength={1}
                         onChange={e => setKeybinds(prev => ({ ...prev, forward: e.target.value.toLowerCase() }))}
                       />
                       <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Reverse Graph</span>
                       <input
-                        style={{ ...styles.settingsInput, textAlign: 'center', padding: '4px' }}
+                        style={{ ...styles.settingsInput, textAlign: 'center', padding: 'var(--space-xs)' }}
                         value={keybinds.reverse}
                         maxLength={1}
                         onChange={e => setKeybinds(prev => ({ ...prev, reverse: e.target.value.toLowerCase() }))}
                       />
                       <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Toggle SCC</span>
                       <input
-                        style={{ ...styles.settingsInput, textAlign: 'center', padding: '4px' }}
+                        style={{ ...styles.settingsInput, textAlign: 'center', padding: 'var(--space-xs)' }}
                         value={keybinds.toggleSCC}
                         maxLength={1}
                         onChange={e => setKeybinds(prev => ({ ...prev, toggleSCC: e.target.value.toLowerCase() }))}
                       />
                       <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Export Menu</span>
                       <input
-                        style={{ ...styles.settingsInput, textAlign: 'center', padding: '4px' }}
+                        style={{ ...styles.settingsInput, textAlign: 'center', padding: 'var(--space-xs)' }}
                         value={keybinds.export}
                         maxLength={1}
                         onChange={e => setKeybinds(prev => ({ ...prev, export: e.target.value.toLowerCase() }))}
@@ -1777,13 +1761,14 @@ export default function App() {
 
                   <div style={styles.formGroup}>
                     <label style={styles.label}>GRAPH CACHE</label>
-                    <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '0 0 10px 0', lineHeight: 1.5 }}>
-                      Delete all cached repository graphs from disk. The next scan will re-analyse from scratch.
+                    <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '0 0 var(--space-md) 0', lineHeight: 1.5 }}>
+                      Loom keeps the graph of every project you scan in ~/.loom/graph_cache, so it reopens instantly.
+                      Purging deletes all of them. Your code is not touched, and the next scan starts from scratch.
                     </p>
                     <button
-                      id="btn-clear-cache"
+                      id="btn-purge-cache"
                       style={{
-                        width: '100%', padding: '10px',
+                        width: '100%', padding: 'var(--space-md)',
                         background: clearingCache ? '#555' : '#ff5555',
                         border: 'none', color: '#fff', fontFamily: 'var(--font-mono)',
                         fontSize: '12px', fontWeight: 600, letterSpacing: '0.05em',
@@ -1793,16 +1778,16 @@ export default function App() {
                       onClick={async () => {
                         setClearingCache(true);
                         try {
-                          const res = await fetch(`${API}/clear-cache`, { method: 'DELETE' });
+                          const res = await fetch(`${API}/graph-cache`, { method: 'DELETE' });
                           const data = await res.json();
                           alert(data.status === 'ok'
-                            ? `Cache cleared — ${data.deleted} file(s) removed.`
+                            ? `Graph cache purged: ${data.deleted} graph(s), ${(data.freed / 1e6).toFixed(1)} MB.`
                             : `Error: ${data.message}`);
                         } catch (e) { alert('Error: ' + e.message); }
                         setClearingCache(false);
                       }}
                     >
-                      {clearingCache ? 'CLEARING...' : 'CLEAR GRAPH CACHE'}
+                      {clearingCache ? 'PURGING...' : 'PURGE GRAPH CACHE'}
                     </button>
                   </div>
                 </div>
@@ -1871,7 +1856,7 @@ export default function App() {
                     display: 'flex',
                     flexDirection: 'column',
                     alignItems: 'center',
-                    paddingTop: '12px',
+                    paddingTop: 'var(--space-md)',
                     cursor: 'pointer',
                     transition: 'background var(--transition-fast)'
                   }}
@@ -1890,7 +1875,7 @@ export default function App() {
                     />
                     <div style={styles.inspectorHeader}>
                       <span style={styles.inspectorTitle}>NODE INSPECTOR</span>
-                      <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                      <div style={{ display: 'flex', gap: 'var(--space-xs)', alignItems: 'center' }}>
                         <button
                           title="Hide inspector"
                           style={styles.inspectorClose}
@@ -1911,7 +1896,9 @@ export default function App() {
                     <div style={styles.inspectorBody}>
                       <div style={styles.inspectorSection}>
                         <div style={styles.inspectorLabel}>TYPE</div>
-                        <div style={styles.inspectorValue}>{selected.type}</div>
+                        <div style={styles.inspectorValue}>
+                          {[selected.type, ...(selected.tags || [])].join(' · ')}
+                        </div>
                       </div>
 
                       <div style={styles.inspectorSection}>
@@ -1925,7 +1912,7 @@ export default function App() {
                           <ReactMarkdown
                             components={{
                               // Paragraphs
-                              p: ({node, ...props}) => <p style={{margin: '0 0 8px 0', lineHeight: 1.75}} {...props} />,
+                              p: ({node, ...props}) => <p style={{margin: '0 0 var(--space-sm) 0', lineHeight: 1.75}} {...props} />,
                               // Bold / italic
                               strong: ({node, ...props}) => <strong style={{color: 'var(--text-primary)', fontWeight: 600}} {...props} />,
                               em: ({node, ...props}) => <em style={{color: 'var(--accent-primary)', fontStyle: 'italic'}} {...props} />,
@@ -1936,7 +1923,7 @@ export default function App() {
                                   background: 'var(--bg-secondary)',
                                   border: '1px solid var(--border-subtle)',
                                   borderRadius: '3px',
-                                  padding: '1px 5px',
+                                  padding: '1px var(--space-xs)',
                                   fontSize: '11px',
                                   fontFamily: 'monospace',
                                   color: 'var(--accent-secondary)',
@@ -1949,27 +1936,27 @@ export default function App() {
                                   background: 'var(--bg-secondary)',
                                   border: '1px solid var(--border-subtle)',
                                   borderRadius: '4px',
-                                  padding: '10px',
+                                  padding: 'var(--space-md)',
                                   fontSize: '11px',
                                   overflowX: 'auto',
-                                  margin: '6px 0',
+                                  margin: 'var(--space-sm) 0',
                                   lineHeight: 1.5,
                                   fontFamily: 'monospace',
                                   color: 'var(--text-tertiary)',
                                 }} {...props} />
                               ),
                               // Headings
-                              h1: ({node, ...props}) => <div style={{color: 'var(--text-primary)', fontWeight: 700, fontSize: '13px', marginBottom: '6px', marginTop: '12px', letterSpacing: '0.05em', textTransform: 'uppercase'}} {...props} />,
-                              h2: ({node, ...props}) => <div style={{color: 'var(--text-primary)', fontWeight: 600, fontSize: '12px', marginBottom: '4px', marginTop: '10px'}} {...props} />,
-                              h3: ({node, ...props}) => <div style={{color: 'var(--accent-primary)', fontWeight: 600, fontSize: '12px', marginBottom: '3px', marginTop: '8px'}} {...props} />,
+                              h1: ({node, ...props}) => <div style={{color: 'var(--text-primary)', fontWeight: 700, fontSize: '13px', marginBottom: 'var(--space-sm)', marginTop: 'var(--space-md)', letterSpacing: '0.05em', textTransform: 'uppercase'}} {...props} />,
+                              h2: ({node, ...props}) => <div style={{color: 'var(--text-primary)', fontWeight: 600, fontSize: '12px', marginBottom: 'var(--space-xs)', marginTop: 'var(--space-md)'}} {...props} />,
+                              h3: ({node, ...props}) => <div style={{color: 'var(--accent-primary)', fontWeight: 600, fontSize: '12px', marginBottom: 'var(--space-xs)', marginTop: 'var(--space-sm)'}} {...props} />,
                               // Lists
-                              ul: ({node, ...props}) => <ul style={{paddingLeft: '16px', margin: '3px 0 8px 0'}} {...props} />,
-                              ol: ({node, ...props}) => <ol style={{paddingLeft: '16px', margin: '3px 0 8px 0'}} {...props} />,
-                              li: ({node, ...props}) => <li style={{marginBottom: '3px', lineHeight: 1.6}} {...props} />,
+                              ul: ({node, ...props}) => <ul style={{paddingLeft: 'var(--space-lg)', margin: 'var(--space-xs) 0 var(--space-sm) 0'}} {...props} />,
+                              ol: ({node, ...props}) => <ol style={{paddingLeft: 'var(--space-lg)', margin: 'var(--space-xs) 0 var(--space-sm) 0'}} {...props} />,
+                              li: ({node, ...props}) => <li style={{marginBottom: 'var(--space-xs)', lineHeight: 1.6}} {...props} />,
                               // Blockquote
-                              blockquote: ({node, ...props}) => <blockquote style={{borderLeft: '2px solid var(--accent-primary)', margin: '6px 0', paddingLeft: '10px', color: 'var(--text-tertiary)', fontStyle: 'italic'}} {...props} />,
+                              blockquote: ({node, ...props}) => <blockquote style={{borderLeft: '2px solid var(--accent-primary)', margin: 'var(--space-sm) 0', paddingLeft: 'var(--space-md)', color: 'var(--text-tertiary)', fontStyle: 'italic'}} {...props} />,
                               // Horizontal rule
-                              hr: () => <hr style={{border: 'none', borderTop: '1px solid var(--border-subtle)', margin: '10px 0'}} />,
+                              hr: () => <hr style={{border: 'none', borderTop: '1px solid var(--border-subtle)', margin: 'var(--space-md) 0'}} />,
                             }}
                           >
                             {details}
@@ -1979,20 +1966,20 @@ export default function App() {
 
 
                       {/* Dock action buttons */}
-                      <div style={{ ...styles.inspectorSection, display: 'flex', gap: '8px', marginTop: '4px' }}>
+                      <div style={{ ...styles.inspectorSection, display: 'flex', gap: 'var(--space-sm)', marginTop: 'var(--space-xs)' }}>
                         <button
-                          style={{ ...styles.btnPrimary, flex: 1, padding: '8px', fontSize: '11px' }}
+                          style={{ ...styles.btnPrimary, flex: 1, padding: 'var(--space-sm)', fontSize: '11px' }}
                           onClick={() => openSource(selected)}
                         >
                           ◫ View Source
                         </button>
                         {/* Ask AI only for code nodes — file nodes are too large for context */}
-                        {['function', 'class', 'interface', 'struct', 'method', 'variable', 'constant'].includes(selected.type) && (
+                        {isSymbol(selected) && (
                           <button
                             style={{
                               ...styles.btnPrimary,
                               flex: 1,
-                              padding: '8px',
+                              padding: 'var(--space-sm)',
                               fontSize: '11px',
                               background: 'transparent',
                               border: '1px solid var(--accent-primary)',
@@ -2008,7 +1995,7 @@ export default function App() {
                         )}
                       </div>
 
-                      {["function", "class"].includes(selected.type) && (
+                      {isCallable(selected) && (
                         <div style={styles.inspectorSection}>
                           <button
                             style={styles.btnPrimary}
@@ -2026,8 +2013,8 @@ export default function App() {
 
 
 
-              <Canvas shadows onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); setShowModeMenu(false); setShowExportMenu(false); setShowSettingsMenu(false); }} style={styles.canvas}>
-                <CameraHandler selected={selected} layout={layoutPositions} sphereRadius={sphereRadius} focusSignal={cameraFocusSignal} dockOpen={dockOpen} />
+              <Canvas shadows onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); setShowModeMenu(false); setShowExportMenu(false); setShowSettingsMenu(false); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
+                <CameraHandler selected={selected} layout={layoutPositions} reach={graphView.reach} sphereRadius={sphereRadius} focusSignal={cameraFocusSignal} dockOpen={dockOpen} />
                 <PerspectiveCamera makeDefault position={[0, sphereRadius * 2, sphereRadius * 2.8]} fov={35} far={10000} />
                 <ambientLight intensity={0.15} />
                 <pointLight position={[20, 100, 20]} intensity={2.5} color="#a3ff5c" />
@@ -2068,7 +2055,7 @@ export default function App() {
                         />
                       </mesh>
                       <Billboard position={[0, 4, 0]}>
-                        <Text fontSize={0.8} color={isDeleted ? "#888888" : "#e8e8ea"} fillOpacity={isDeleted ? 0.45 : 1}>{n.label}</Text>
+                        <Text fontSize={0.8 * labelScale} color={isDeleted ? "#888888" : "#e8e8ea"} fillOpacity={isDeleted ? 0.45 : 1}>{n.label}</Text>
                       </Billboard>
                     </Float>
                   );
@@ -2077,10 +2064,10 @@ export default function App() {
                   <Line
                     key={i}
                     points={[layoutPositions[l.source], layoutPositions[l.target]]}
-                    color={l.type === 'call' ? '#a3ff5c' : '#3a3a3e'}
-                    lineWidth={l.type === 'call' ? 1.5 : 0.4}
+                    color={l.type === 'call' ? '#a3ff5c' : '#8a8a96'}
+                    lineWidth={l.type === 'call' ? 1.5 : 0.8}
                     transparent
-                    opacity={0.6}
+                    opacity={0.65}
                   />
                 ))}
                 <ContactShadows position={[0, -40, 0]} opacity={0.3} scale={200} blur={2.5} far={40} />
@@ -2090,7 +2077,7 @@ export default function App() {
 
           {view === "callers" && callersGraphData && (
             <>
-              <div style={styles.callersControls}>
+              <div style={{ ...styles.callersControls, maxWidth: `calc(${callGraphWidth} - 2 * var(--space-lg))` }}>
                 <button
                   onClick={() => {
                     const currentSelected = selected;
@@ -2109,8 +2096,8 @@ export default function App() {
 
                 {/* Perspective badge */}
                 <div style={{
-                  display: 'flex', alignItems: 'center', gap: 4,
-                  padding: '3px 10px',
+                  display: 'flex', alignItems: 'center', gap: 'var(--space-xs)',
+                  padding: 'var(--space-xs) var(--space-md)',
                   background: callPerspective === 'forward' ? 'rgba(163,255,92,0.12)' : 'rgba(92,156,255,0.12)',
                   border: `1px solid ${callPerspective === 'forward' ? 'rgba(163,255,92,0.35)' : 'rgba(92,156,255,0.35)'}`,
                   borderRadius: 2, fontSize: '11px', fontFamily: 'var(--font-mono)',
@@ -2144,8 +2131,8 @@ export default function App() {
                 </div>
               </div>
 
-              <Canvas shadows onPointerMissed={() => { }} style={styles.canvas}>
-                <CameraControls makeDefault minDistance={10} maxDistance={500} />
+              <Canvas shadows onPointerMissed={() => { }} style={{ ...styles.canvas, width: `calc(${callGraphWidth})` }}>
+                <CallGraphCamera width={callGraphLayout.width} depth={callGraphLayout.depth} />
                 <PerspectiveCamera makeDefault position={[0, 50, 100]} fov={35} />
                 <ambientLight intensity={0.15} />
                 <pointLight position={[20, 100, 20]} intensity={2.5} color="#a3ff5c" />
@@ -2156,27 +2143,7 @@ export default function App() {
                   if (!filteredGraph) return null;
                   const { nodes: filteredNodes } = filteredGraph;
 
-                  // Group nodes by depth for horizontal spacing
-                  const nodesByDepth = {};
-                  filteredNodes.forEach(node => {
-                    if (!nodesByDepth[node.depth]) nodesByDepth[node.depth] = [];
-                    nodesByDepth[node.depth].push(node);
-                  });
-
-                  // Calculate positions: selected at top, callers below in rows
-                  const nodePositions = {};
-                  Object.keys(nodesByDepth).forEach(depth => {
-                    const nodesAtDepth = nodesByDepth[depth];
-                    const spacing = 25;
-                    const startX = -((nodesAtDepth.length - 1) * spacing) / 2;
-                    nodesAtDepth.forEach((node, idx) => {
-                      nodePositions[node.id] = [
-                        startX + idx * spacing,  // X: horizontal spread
-                        0,                         // Y: flat
-                        parseInt(depth) * 30       // Z: depth levels go back
-                      ];
-                    });
-                  });
+                  const nodePositions = callGraphLayout.positions;
 
                   // Use filtered nodes for rendering
                   const visibleNodes = filteredNodes;
@@ -2228,12 +2195,12 @@ export default function App() {
                             emissiveIntensity={isCenter ? 3 : (inCycle ? 2.5 : 1.5)}
                           />
                         </mesh>
-                        <Billboard position={[0, 4, 0]}>
+                        <Billboard position={[0, isCenter ? 5.5 : 4, 0]}>
                           <Text fontSize={0.8} color="#e8e8ea">{node.name}</Text>
                         </Billboard>
                         {/* File origin label */}
-                        <Billboard position={[0, 2.5, 0]}>
-                          <Text fontSize={0.35} color="#888">{truncatePath(node.fileId)}</Text>
+                        <Billboard position={[0, isCenter ? 4.2 : 2.7, 0]}>
+                          <Text fontSize={0.45} color="#888">{truncatePath(node.fileId)}</Text>
                         </Billboard>
                         {node.isEntryPoint && (
                           <Billboard position={[0, -4, 0]}>
@@ -2258,7 +2225,7 @@ export default function App() {
                                 <div style={{
                                   background: 'rgba(0,0,0,0.85)',
                                   color: '#fff',
-                                  padding: '6px 10px',
+                                  padding: 'var(--space-sm) var(--space-md)',
                                   borderRadius: '4px',
                                   fontSize: '12px',
                                   whiteSpace: 'nowrap',
@@ -2299,28 +2266,10 @@ export default function App() {
                 {(() => {
                   // Use memoized filtered data
                   if (!filteredGraph) return null;
-                  const { nodes: filteredNodes, edges: filteredEdges } = filteredGraph;
+                  const { nodes: shownNodes, edges: filteredEdges } = filteredGraph;
+                  const centerId = shownNodes.find(n => n.depth === 0)?.id;
 
-                  // Recalculate positions for edges using filtered nodes
-                  const nodesByDepth = {};
-                  filteredNodes.forEach(node => {
-                    if (!nodesByDepth[node.depth]) nodesByDepth[node.depth] = [];
-                    nodesByDepth[node.depth].push(node);
-                  });
-
-                  const nodePositions = {};
-                  Object.keys(nodesByDepth).forEach(depth => {
-                    const nodesAtDepth = nodesByDepth[depth];
-                    const spacing = 25;
-                    const startX = -((nodesAtDepth.length - 1) * spacing) / 2;
-                    nodesAtDepth.forEach((node, idx) => {
-                      nodePositions[node.id] = [
-                        startX + idx * spacing,
-                        0,
-                        parseInt(depth) * 30
-                      ];
-                    });
-                  });
+                  const nodePositions = callGraphLayout.positions;
 
                   return filteredEdges.map((edge, i) => {
                     const callerPos = nodePositions[edge.caller];
@@ -2333,12 +2282,10 @@ export default function App() {
                     const dz = calleePos[2] - callerPos[2];
                     const angle = Math.atan2(dx, dz);
 
-                    // Position arrow 80% along the line (closer to callee)
-                    const arrowPos = [
-                      callerPos[0] + dx * 0.8,
-                      0,
-                      callerPos[2] + dz * 0.8
-                    ];
+                    // The arrow's tip touches the called node (the centre one is bigger)
+                    const calleeRadius = calleePos === nodePositions[centerId] ? 3 : 1.5;
+                    const along = 1 - (calleeRadius + 1.2) / Math.hypot(dx, dz);
+                    const arrowPos = [callerPos[0] + dx * along, 0, callerPos[2] + dz * along];
 
                     // Cycle edges are red/orange, normal edges are green
                     const edgeColor = edge.isCycleEdge ? "#ff6b6b" : "#a3ff5c";
@@ -2370,7 +2317,7 @@ export default function App() {
 
               {/* Transparency Indicator */}
               {filteredGraph && (filteredGraph.hiddenStats.nodes > 0 || filteredGraph.hiddenStats.sccs > 0) && (
-                <div style={styles.hiddenIndicator}>
+                <div style={{ ...styles.hiddenIndicator, left: `calc(${callGraphWidth} / 2)` }}>
                   ⚠
                   {filteredGraph.hiddenStats.nodes > 0 && ` ${filteredGraph.hiddenStats.nodes} nodes hidden`}
                   {filteredGraph.hiddenStats.sccs > 0 && ` | 🔁 ${filteredGraph.hiddenStats.sccs} SCCs collapsed`}
@@ -2380,7 +2327,7 @@ export default function App() {
                       background: 'transparent',
                       border: '1px solid #ffc107',
                       color: '#ffc107',
-                      padding: '2px 8px',
+                      padding: '2px var(--space-sm)',
                       fontSize: '10px',
                       cursor: 'pointer'
                     }}
@@ -2403,8 +2350,8 @@ export default function App() {
                     >×</button>
                   </div>
                   <div style={styles.inspectorMeta}>
-                    <span style={styles.inspectorMetaItem}>📁 {inspectorNode.fileId}</span>
-                    <span style={styles.inspectorMetaItem}>📊 Depth: {inspectorNode.depth}</span>
+                    {inspectorNode.fileId && <span style={styles.inspectorMetaItem}>📁 {inspectorNode.fileId}</span>}
+                    {inspectorNode.depth !== undefined && <span style={styles.inspectorMetaItem}>📊 Depth: {inspectorNode.depth}</span>}
                     {inspectorNode.inCycle && <span style={{ ...styles.inspectorMetaItem, color: '#ff6b6b' }}>♻ In Cycle</span>}
                   </div>
                   <div style={styles.inspectorActions}>
@@ -2421,7 +2368,7 @@ export default function App() {
                           let mainNode = nodes.find(n => n.id === nodeId);
                           // Fallback: match by label/name and type
                           if (!mainNode) {
-                            mainNode = nodes.find(n => n.label === nodeName && (n.type === "function" || n.type === "class"));
+                            mainNode = nodes.find(n => n.label === nodeName && isCallable(n));
                           }
                           if (mainNode) {
                             setSelected(mainNode);
@@ -2433,7 +2380,7 @@ export default function App() {
                           }
                         }, 150);
                       }}
-                      style={styles.btnSecondary}
+                      style={{ ...styles.btnSecondary, flex: '1 1 auto' }}
                     >
                       View in Main Graph →
                     </button>
@@ -2447,7 +2394,7 @@ export default function App() {
                         setInspectorNode(null);
                         fetchCallersGraph(inspectorNode, callPerspective);
                       }}
-                      style={{ ...styles.btnPrimary, flex: 1 }}
+                      style={{ ...styles.btnPrimary, flex: '1 1 auto' }}
                     >
                       Pivot to this Node ⚡
                     </button>
@@ -2477,6 +2424,9 @@ export default function App() {
           setChatInput={setChatInput}
           chatLoading={chatLoading}
           sendChatMessage={sendChatMessage}
+          ollamaNotice={ollamaNotice}
+          onStartOllama={startOllamaFromChat}
+          onDismissOllamaNotice={() => setOllamaNotice(null)}
           chatContextNode={chatContextNode}
           setChatContextNode={setChatContextNode}
           selected={selected}
@@ -2558,7 +2508,7 @@ const styles = {
     background: 'none',
     border: 'none',
     color: 'var(--text-tertiary)',
-    padding: '8px 16px',
+    padding: 'var(--space-sm) var(--space-lg)',
     cursor: 'pointer',
     fontSize: '13px',
     fontFamily: 'var(--font-mono)',
@@ -2582,7 +2532,7 @@ const styles = {
     background: 'var(--bg-tertiary)',
     border: `1px solid var(--border-default)`,
     color: 'var(--text-primary)',
-    padding: '8px 12px',
+    padding: 'var(--space-sm) var(--space-md)',
     fontSize: '12px',
     fontFamily: 'var(--font-mono)',
     width: '320px',
@@ -2591,10 +2541,11 @@ const styles = {
   },
 
   btnPrimary: {
+    whiteSpace: 'nowrap',
     background: 'var(--accent-primary)',
-    border: 'none',
+    border: '1px solid transparent',
     color: 'var(--bg-primary)',
-    padding: '8px 20px',
+    padding: 'var(--space-sm) var(--space-lg)',
     fontSize: '12px',
     fontWeight: 600,
     fontFamily: 'var(--font-mono)',
@@ -2604,10 +2555,11 @@ const styles = {
   },
 
   btnSecondary: {
+    whiteSpace: 'nowrap',
     background: 'transparent',
     border: `1px solid var(--border-default)`,
     color: 'var(--text-secondary)',
-    padding: '7px 16px',
+    padding: 'var(--space-sm) var(--space-lg)',
     fontSize: '12px',
     fontFamily: 'var(--font-mono)',
     cursor: 'pointer',
@@ -2618,7 +2570,7 @@ const styles = {
     background: 'transparent',
     border: `1px solid var(--border-default)`,
     color: 'var(--text-tertiary)',
-    padding: '8px 12px',
+    padding: 'var(--space-sm) var(--space-md)',
     fontSize: '11px',
     fontFamily: 'var(--font-mono)',
     cursor: 'pointer',
@@ -2642,7 +2594,7 @@ const styles = {
     background: 'var(--bg-tertiary)',
     border: `1px solid var(--border-emphasis)`,
     color: 'var(--text-secondary)',
-    padding: '10px 16px',
+    padding: 'var(--space-md) var(--space-lg)',
     fontSize: '12px',
     fontFamily: 'var(--font-mono)',
     cursor: 'pointer',
@@ -2654,7 +2606,7 @@ const styles = {
     background: 'var(--bg-tertiary)',
     border: `1px solid var(--border-emphasis)`,
     color: 'var(--text-primary)',
-    padding: '10px 14px',
+    padding: 'var(--space-md) var(--space-lg)',
     fontSize: '12px',
     fontFamily: 'var(--font-mono)',
     width: '200px',
@@ -2786,12 +2738,13 @@ const styles = {
 
   callersControls: {
     position: 'absolute',
-    top: '12px',
+    top: 'var(--space-lg)',
     left: 'var(--space-lg)',
     zIndex: 100,
     display: 'flex',
     gap: 'var(--space-md)',
     alignItems: 'center',
+    flexWrap: 'wrap',
     background: 'var(--bg-tertiary)',
     padding: 'var(--space-md)',
     border: '1px solid var(--border-emphasis)',
@@ -2810,7 +2763,7 @@ const styles = {
     background: 'var(--bg-secondary)',
     border: '1px solid var(--border-default)',
     color: 'var(--text-primary)',
-    padding: '4px 8px',
+    padding: 'var(--space-xs) var(--space-sm)',
     fontSize: '11px',
     width: '40px',
     fontFamily: 'var(--font-mono)'
@@ -2821,11 +2774,11 @@ const styles = {
   },
 
   callerNode: {
-    padding: '8px',
+    padding: 'var(--space-sm)',
     fontSize: '11px',
     color: 'var(--text-primary)',
     borderLeft: '2px solid var(--border-emphasis)',
-    marginBottom: '4px',
+    marginBottom: 'var(--space-xs)',
     display: 'flex',
     alignItems: 'center',
     gap: 'var(--space-sm)'
@@ -2834,7 +2787,7 @@ const styles = {
   depthBadge: {
     background: 'var(--accent-primary)',
     color: 'var(--bg-primary)',
-    padding: '2px 6px',
+    padding: '2px var(--space-sm)',
     fontSize: '9px',
     fontWeight: 600,
     borderRadius: '2px'
@@ -2843,7 +2796,7 @@ const styles = {
   entryPointBadge: {
     background: 'var(--error)',
     color: '#fff',
-    padding: '2px 6px',
+    padding: '2px var(--space-sm)',
     fontSize: '9px',
     fontWeight: 600,
     borderRadius: '2px',
@@ -2854,7 +2807,7 @@ const styles = {
     background: 'rgba(255, 193, 7, 0.1)',
     border: '1px solid rgba(255, 193, 7, 0.3)',
     color: '#ffc107',
-    padding: '8px',
+    padding: 'var(--space-sm)',
     fontSize: '11px',
     marginTop: 'var(--space-sm)',
     marginBottom: 'var(--space-md)'
@@ -2872,7 +2825,7 @@ const styles = {
   perspectiveToggle: {
     display: 'flex',
     flexDirection: 'column',
-    gap: '4px',
+    gap: 'var(--space-xs)',
     fontSize: '10px',
     color: 'var(--text-secondary)',
     marginBottom: '0px'
@@ -2881,7 +2834,7 @@ const styles = {
   radioLabel: {
     display: 'flex',
     alignItems: 'center',
-    gap: '6px',
+    gap: 'var(--space-sm)',
     cursor: 'pointer',
     fontSize: '11px',
     color: 'var(--text-primary)'
@@ -2962,7 +2915,7 @@ const styles = {
     background: 'var(--bg-tertiary)',
     border: `1px solid var(--border-default)`,
     color: 'var(--text-primary)',
-    padding: '12px',
+    padding: 'var(--space-md)',
     fontSize: '13px',
     fontFamily: 'var(--font-mono)',
     outline: 'none',
@@ -2999,7 +2952,7 @@ const styles = {
     position: 'absolute',
     top: 0,
     right: 0,
-    width: '400px',
+    width: CALL_PANEL_WIDTH,
     height: '100%',
     background: 'var(--bg-tertiary)',
     borderLeft: `1px solid var(--border-default)`,
@@ -3030,7 +2983,7 @@ const styles = {
     color: 'var(--text-tertiary)',
     fontSize: '20px',
     cursor: 'pointer',
-    padding: '0 4px',
+    padding: '0 var(--space-xs)',
     lineHeight: 1
   },
 
@@ -3048,7 +3001,10 @@ const styles = {
   },
 
   inspectorActions: {
-    padding: 'var(--space-md) var(--space-lg)',
+    padding: 'var(--space-lg)',
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: 'var(--space-md)',
     borderBottom: `1px solid var(--border-subtle)`
   },
 
@@ -3087,7 +3043,7 @@ const styles = {
     background: 'var(--bg-tertiary)',
     border: '1px solid var(--border-default)',
     color: 'var(--text-primary)',
-    padding: '4px 8px',
+    padding: 'var(--space-xs) var(--space-sm)',
     fontSize: '11px',
     fontFamily: 'var(--font-mono)',
     cursor: 'pointer',
@@ -3125,7 +3081,7 @@ const styles = {
     position: 'absolute',
     top: '100%',
     left: 0,
-    marginTop: '4px',
+    marginTop: 'var(--space-xs)',
     background: 'var(--bg-secondary)',
     border: '1px solid var(--border-emphasis)',
     minWidth: '160px',
@@ -3134,7 +3090,7 @@ const styles = {
   },
 
   exportOption: {
-    padding: '10px 14px',
+    padding: 'var(--space-md) var(--space-lg)',
     fontSize: '12px',
     color: 'var(--text-primary)',
     cursor: 'pointer',
@@ -3143,7 +3099,7 @@ const styles = {
   },
 
   exportHint: {
-    padding: '8px 14px',
+    padding: 'var(--space-sm) var(--space-lg)',
     fontSize: '10px',
     color: 'var(--text-tertiary)',
     borderTop: '1px solid var(--border-subtle)',
@@ -3152,12 +3108,15 @@ const styles = {
 
   // Git Status Legend Styles
   gitLegend: {
+    position: 'absolute',
+    top: 'var(--space-lg)',
+    left: 'var(--space-lg)',
+    zIndex: 100,
     display: 'flex',
     alignItems: 'center',
-    gap: '12px',
-    marginLeft: '16px',
-    padding: '6px 12px',
-    background: 'rgba(255, 255, 255, 0.03)',
+    gap: 'var(--space-md)',
+    padding: 'var(--space-sm) var(--space-md)',
+    background: 'var(--bg-tertiary)',
     border: '1px solid var(--border-subtle)',
     fontSize: '10px',
     color: 'var(--text-secondary)'
@@ -3174,7 +3133,7 @@ const styles = {
   gitLegendItem: {
     display: 'flex',
     alignItems: 'center',
-    gap: '5px',
+    gap: 'var(--space-xs)',
     fontSize: '10px',
     color: 'var(--text-secondary)'
   },
@@ -3190,7 +3149,7 @@ const styles = {
   dropdownContainer: {
     display: 'flex',
     alignItems: 'center',
-    gap: '8px',
+    gap: 'var(--space-sm)',
     marginLeft: 'auto'
   },
 
@@ -3198,7 +3157,7 @@ const styles = {
     position: 'absolute',
     top: '100%',
     left: 0,
-    marginTop: '4px',
+    marginTop: 'var(--space-xs)',
     background: 'var(--bg-secondary)',
     border: '1px solid var(--border-emphasis)',
     minWidth: '180px',
@@ -3207,7 +3166,7 @@ const styles = {
   },
 
   dropdownSection: {
-    padding: '8px 14px 4px',
+    padding: 'var(--space-sm) var(--space-lg) var(--space-xs)',
     fontSize: '9px',
     color: 'var(--text-tertiary)',
     letterSpacing: '0.1em',
@@ -3216,7 +3175,7 @@ const styles = {
   },
 
   dropdownOption: {
-    padding: '10px 14px',
+    padding: 'var(--space-md) var(--space-lg)',
     fontSize: '12px',
     color: 'var(--text-primary)',
     cursor: 'pointer',
@@ -3235,11 +3194,11 @@ const styles = {
   dropdownDivider: {
     height: '1px',
     background: 'var(--border-subtle)',
-    margin: '4px 0'
+    margin: 'var(--space-xs) 0'
   },
 
   dropdownHint: {
-    padding: '8px 14px',
+    padding: 'var(--space-sm) var(--space-lg)',
     fontSize: '10px',
     color: 'var(--text-tertiary)',
     borderTop: '1px solid var(--border-subtle)',

@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useCallback } from 'react';
 import Editor from '@monaco-editor/react';
 import ReactMarkdown from 'react-markdown';
+import OllamaNotice from './OllamaNotice';
 import remarkGfm from 'remark-gfm';
 
 // ---------------------------------------------------------------------------
@@ -181,6 +182,7 @@ export default function BottomDock({
   chatMessages, setChatMessages,
   chatInput, setChatInput,
   chatLoading, sendChatMessage,
+  ollamaNotice, onStartOllama, onDismissOllamaNotice,
   chatContextNode, setChatContextNode,
   selected,
   startDockResize,
@@ -238,7 +240,7 @@ export default function BottomDock({
     if (chatEndRef.current && dockTab === 'chat') {
       chatEndRef.current.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [chatMessages, dockTab]);
+  }, [chatMessages, dockTab, ollamaNotice]);
 
   // Context switched = the node we sent last message about differs from currently selected
   const didContextSwitch =
@@ -426,6 +428,9 @@ export default function BottomDock({
                     </span>
                   </div>
                 </div>
+              )}
+              {ollamaNotice && (
+                <OllamaNotice status={ollamaNotice.status} onStart={onStartOllama} onDismiss={onDismissOllamaNotice} />
               )}
               <div ref={chatEndRef} />
             </div>

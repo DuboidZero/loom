@@ -3,151 +3,25 @@
  *
  * VSCode-style Explorer sidebar. Renders a collapsible hierarchical tree:
  *   Source Files  → expandable containers (default collapsed)
- *     Classes     → expandable sub-groups
- *       Methods   → leaf items
- *     Functions   → leaf items (direct children of file)
+ *     Symbols     → expandable when something is declared inside them
  *
  * No physical directories are shown — files are the outermost level.
  * Also hosts: Search input + Language/Type Filter popover at the top.
  */
-import React, { useState, useMemo, useCallback } from 'react';
-
-// ---------------------------------------------------------------------------
-// Colour palettes — single source of truth for Sidebar icons.
-// These MUST stay in sync with langMap / typeMap in App.js.
-// ---------------------------------------------------------------------------
-const LANG_COLOURS = {
-  // ── Web / JS ecosystem ──────────────────────────────────────────────────
-  py:    '#c2c2c2',   // Python   — neutral grey (matches CPython logo)
-  js:    '#f7df1e',   // JS       — official yellow
-  jsx:   '#61dafb',   // React    — official cyan
-  ts:    '#007acc',   // TS       — official blue
-  tsx:   '#3178c6',   // TS-React — slightly darker blue
-  // ── Systems languages ────────────────────────────────────────────────────
-  c:     '#a8b9cc',   // C        — classic blue-grey
-  h:     '#a8b9cc',   // C header — same as C
-  cpp:   '#f34b7d',   // C++      — pink (GitHub linguist)
-  hpp:   '#f34b7d',   // C++ header — same as C++
-  java:  '#b07219',   // Java     — brown-gold (GitHub linguist)
-  cs:    '#178600',   // C#       — green (GitHub linguist)
-  rs:    '#dea584',   // Rust     — peach-orange (GitHub linguist)
-  go:    '#00ADD8',   // Go       — official Go blue
-  // ── JVM / FP ─────────────────────────────────────────────────────────────
-  scala: '#DC322F',   // Scala    — official red
-  kt:    '#7F52FF',   // Kotlin   — official purple
-  kts:   '#7F52FF',   // Kotlin Script
-  // ── Scripting ────────────────────────────────────────────────────────────
-  rb:    '#CC342D',   // Ruby     — official red
-  php:   '#777BB4',   // PHP      — official purple
-  lua:   '#2C7EDE',   // Lua      — bright blue (dark navy is too low-contrast)
-  pl:    '#0298C3',   // Perl     — blue
-  pm:    '#0298C3',   // Perl module
-  r:     '#276DC3',   // R        — official R blue
-  sh:    '#89E051',   // Shell    — green (GitHub linguist)
-  bash:  '#89E051',   // Bash     — same as shell
-  // ── Mobile / modern ──────────────────────────────────────────────────────
-  swift: '#F05138',   // Swift    — official orange-red
-  dart:  '#00B4AB',   // Dart     — official teal
-  // ── Functional / emerging ─────────────────────────────────────────────────
-  ex:    '#6E4A7E',   // Elixir   — official purple
-  exs:   '#6E4A7E',   // Elixir Script
-  zig:   '#F7A41D',   // Zig      — official amber
-  // ── Notebooks ─────────────────────────────────────────────────────────────
-  ipynb: '#F37726',   // Jupyter  — official orange
-};
-
-const TYPE_COLOURS = {
-  function:  '#DCDCAA',  // VSCode golden yellow
-  class:     '#4EC9B0',  // VSCode teal
-  interface: '#C792EA',  // soft purple
-  struct:    '#56B6C2',  // steel cyan
-  module:    '#E5C07B',  // warm amber
-};
+import React, { useState, useMemo } from 'react';
+import { groupByParent, visibleChildren } from './graphData';
+import { LANGUAGES, NODE_TYPES, extensionOf, isSymbol } from './nodeTypes';
 
 // ---------------------------------------------------------------------------
 // Tree building: files as outermost level, no directory grouping
-// Returns:  [ { type:'file', name, fileNode, children:[...] }, ... ]
-//   children: [ { type:'class', ...children:[{type:'symbol',...}] }, {type:'symbol',...}, ... ]
 // ---------------------------------------------------------------------------
-function buildTree(nodes) {
-  const fileNodes = nodes.filter(n => n.type === 'file');
-  const symbolNodes = nodes.filter(n =>
-    ['function', 'class', 'interface', 'struct', 'module'].includes(n.type)
-  );
+const byLabel = (a, b) => a.label.localeCompare(b.label);
+const matches = (node, query) => node.label.toLowerCase().includes(query);
 
-  return fileNodes
-    .map(fileNode => {
-      // backend ID format: "file:relPath"
-      const relPath = fileNode.id.replace(/^file:/, '');
-
-      // Collect symbols belonging to this file
-      const fileSymbols = symbolNodes.filter(sym => {
-        const parts = sym.id.split(':');
-        // ID format: "type:relPath:name"
-        return parts.length >= 3 && parts.slice(1, -1).join(':') === relPath;
-      });
-
-      const classes   = fileSymbols.filter(s => s.type === 'class');
-      const functions = fileSymbols.filter(s => s.type !== 'class');
-
-      // Try to nest functions under their parent class (code-inclusion heuristic)
-      const classItems = classes.map(cls => {
-        const methods = functions.filter(fn =>
-          cls.code && cls.code.includes(fn.label.replace(/\(\)$/, ''))
-        );
-        const standalone = functions.filter(fn =>
-          !classes.some(c => c.code && c.code.includes(fn.label.replace(/\(\)$/, '')))
-        );
-        return {
-          type: 'class',
-          name: cls.label,
-          node: cls,
-          children: methods
-            .sort((a, b) => a.label.localeCompare(b.label))
-            .map(m => ({ type: 'symbol', name: m.label, node: m }))
-        };
-        void standalone; // unused here; handled below
-      });
-
-      // Standalone functions (not in any class)
-      const nestedInClass = new Set(
-        classes.flatMap(cls =>
-          functions
-            .filter(fn => cls.code && cls.code.includes(fn.label.replace(/\(\)$/, '')))
-            .map(fn => fn.id)
-        )
-      );
-      const standaloneSymbols = functions
-        .filter(fn => !nestedInClass.has(fn.id))
-        .sort((a, b) => a.label.localeCompare(b.label))
-        .map(fn => ({ type: 'symbol', name: fn.label, node: fn }));
-
-      const children = [
-        ...classItems.sort((a, b) => a.name.localeCompare(b.name)),
-        ...standaloneSymbols
-      ];
-
-      return {
-        type: 'file',
-        name: fileNode.label,
-        path: relPath,
-        fileNode,
-        children
-      };
-    })
-    .sort((a, b) => a.name.localeCompare(b.name));
-}
-
-// ---------------------------------------------------------------------------
-// Search match helper
-// ---------------------------------------------------------------------------
-function treeMatchesSearch(item, query) {
-  if (!query) return true;
-  const q = query.toLowerCase();
-  if (item.name?.toLowerCase().includes(q)) return true;
-  if (item.type === 'file')  return item.children?.some(c => treeMatchesSearch(c, query));
-  if (item.type === 'class') return item.children?.some(c => treeMatchesSearch(c, query));
-  return false;
+/** A search keeps matching nodes, and the nodes that lead to them. */
+function treeMatchesSearch(node, childrenOf, query) {
+  return !query || matches(node, query)
+    || (childrenOf.get(node.id) || []).some(c => treeMatchesSearch(c, childrenOf, query));
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +44,7 @@ function ChevronDown({ size = 12 }) {
 }
 
 function FileIcon({ ext }) {
-  const color = LANG_COLOURS[ext] || '#858585';
+  const color = LANGUAGES[ext]?.color || '#858585';
   return (
     <svg width="13" height="14" viewBox="0 0 13 16" fill="none" style={{ flexShrink: 0 }}>
       <path d="M1 1.5A.5.5 0 0 1 1.5 1H8L12 5V14.5a.5.5 0 0 1-.5.5h-10a.5.5 0 0 1-.5-.5v-13Z" fill={color} opacity="0.9" />
@@ -182,14 +56,14 @@ function FileIcon({ ext }) {
 function ClassIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
-      <rect x="1" y="2" width="12" height="10" rx="1" stroke={TYPE_COLOURS.class} strokeWidth="1.3" fill="none" />
-      <line x1="1" y1="6" x2="13" y2="6" stroke={TYPE_COLOURS.class} strokeWidth="1" />
+      <rect x="1" y="2" width="12" height="10" rx="1" stroke={NODE_TYPES.class.color} strokeWidth="1.3" fill="none" />
+      <line x1="1" y1="6" x2="13" y2="6" stroke={NODE_TYPES.class.color} strokeWidth="1" />
     </svg>
   );
 }
 
 function SymbolIcon({ type }) {
-  const color = TYPE_COLOURS[type] || '#858585';
+  const color = NODE_TYPES[type]?.color || '#858585';
   return (
     <svg width="14" height="14" viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
       <circle cx="7" cy="7" r="3.5" stroke={color} strokeWidth="1.3" fill="none" />
@@ -209,151 +83,85 @@ function ExplorerIcon() {
 // ---------------------------------------------------------------------------
 // Tree item renderer
 // ---------------------------------------------------------------------------
-function TreeItem({ item, depth, selectedNodeId, onNodeSelect, search, filterLangs, filterTypes }) {
+function TreeItem({ node, depth, ...shared }) {
+  const { childrenOf, hiddenTypes, search, selectedNodeId, onNodeSelect } = shared;
   // All items start collapsed
   const [expanded, setExpanded] = useState(false);
-  const indent = depth * 12;
 
-  if (item.type === 'file') {
-    const ext = item.name.split('.').pop().toLowerCase();
-    if (filterLangs.size > 0 && filterLangs.has(ext)) return null;
+  const isFile = node.type === 'file';
+  const children = visibleChildren(node.id, childrenOf, hiddenTypes);
+  const shownChildren = children
+    .filter(c => treeMatchesSearch(c, childrenOf, search))
+    .sort((a, b) => (b.type === 'class') - (a.type === 'class') || byLabel(a, b));
+  if (search && !matches(node, search) && shownChildren.length === 0) return null;
 
-    const visibleChildren = search
-      ? item.children?.filter(c => treeMatchesSearch(c, search))
-      : item.children;
+  const isSelected = selectedNodeId === node.id;
+  const color = isFile ? undefined : NODE_TYPES[node.type]?.color;
 
-    if (search && !item.name.toLowerCase().includes(search.toLowerCase()) && !visibleChildren?.length) return null;
-
-    const isSelected = selectedNodeId === item.fileNode?.id;
-
-    return (
-      <div>
-        <div
-          className={`tree-row tree-row--file${isSelected ? ' tree-row--active' : ''}`}
-          style={{ paddingLeft: 8 + indent }}
-          onClick={() => {
-            if (isSelected && expanded) {
-              // Second click: collapse and deselect
-              setExpanded(false);
-              onNodeSelect(null);
-            } else {
-              setExpanded(e => !e);
-              if (item.fileNode) onNodeSelect(item.fileNode);
-            }
-          }}
-        >
-          <span className="tree-chevron">
-            {item.children?.length > 0
-              ? (expanded ? <ChevronDown /> : <ChevronRight />)
-              : <span style={{ width: 12, display: 'inline-block' }} />}
-          </span>
-          <span className="tree-icon"><FileIcon ext={ext} /></span>
-          <span className="tree-label">{item.name}</span>
-          {item.children?.length > 0 && !expanded && (
-            <span className="tree-badge">{item.children.length}</span>
-          )}
-        </div>
-        {expanded && (visibleChildren || []).map((child, i) => (
-          <TreeItem
-            key={i} item={child} depth={depth + 1}
-            selectedNodeId={selectedNodeId} onNodeSelect={onNodeSelect}
-            search={search} filterLangs={filterLangs} filterTypes={filterTypes}
-          />
-        ))}
-      </div>
-    );
-  }
-
-  if (item.type === 'class') {
-    if (filterTypes.has('class')) return null;
-    if (search && !item.name.toLowerCase().includes(search.toLowerCase()) && !item.children?.some(c => treeMatchesSearch(c, search))) return null;
-
-    const isSelected = selectedNodeId === item.node?.id;
-
-    return (
-      <div>
-        <div
-          className={`tree-row tree-row--class${isSelected ? ' tree-row--active' : ''}`}
-          style={{ paddingLeft: 8 + indent }}
-          onClick={() => {
-            if (isSelected && expanded) {
-              setExpanded(false);
-              onNodeSelect(null);
-            } else {
-              setExpanded(e => !e);
-              if (item.node) onNodeSelect(item.node);
-            }
-          }}
-        >
-          <span className="tree-chevron">
-            {item.children?.length > 0
-              ? (expanded ? <ChevronDown /> : <ChevronRight />)
-              : <span style={{ width: 12, display: 'inline-block' }} />}
-          </span>
-          <span className="tree-icon"><ClassIcon /></span>
-          <span className="tree-label tree-label--class">{item.name}</span>
-        </div>
-        {expanded && item.children?.map((child, i) => (
-          <TreeItem
-            key={i} item={child} depth={depth + 1}
-            selectedNodeId={selectedNodeId} onNodeSelect={onNodeSelect}
-            search={search} filterLangs={filterLangs} filterTypes={filterTypes}
-          />
-        ))}
-      </div>
-    );
-  }
-
-  // symbol (function / interface / struct / module)
-  if (item.type === 'symbol') {
-    const nodeType = item.node?.type || 'function';
-    if (filterTypes.has(nodeType)) return null;
-    if (search && !item.name.toLowerCase().includes(search.toLowerCase())) return null;
-
-    const isSelected = selectedNodeId === item.node?.id;
-
-    return (
+  return (
+    <div>
       <div
-        className={`tree-row tree-row--symbol${isSelected ? ' tree-row--active' : ''}`}
-        style={{ paddingLeft: 8 + indent + 12 }}
-        onClick={() => item.node && onNodeSelect(item.node)}
+        className={`tree-row${isFile ? ' tree-row--file' : ''}${isSelected ? ' tree-row--active' : ''}`}
+        style={{ paddingLeft: 8 + depth * 12 }}
+        onClick={() => {
+          if (isSelected && expanded) {
+            // Second click: collapse and deselect
+            setExpanded(false);
+            onNodeSelect(null);
+          } else {
+            if (children.length > 0) setExpanded(e => !e);
+            onNodeSelect(node);
+          }
+        }}
       >
-        <span className="tree-icon"><SymbolIcon type={nodeType} /></span>
-        <span className={`tree-label tree-label--${nodeType}`}>{item.name}</span>
+        <span className="tree-chevron">
+          {children.length > 0 && (expanded ? <ChevronDown /> : <ChevronRight />)}
+        </span>
+        <span className="tree-icon">
+          {isFile ? <FileIcon ext={extensionOf(node.label)} />
+            : node.type === 'class' ? <ClassIcon /> : <SymbolIcon type={node.type} />}
+        </span>
+        <span className="tree-label" style={{ color }}>{node.label}</span>
+        {children.length > 0 && !expanded && <span className="tree-badge">{children.length}</span>}
       </div>
-    );
-  }
-
-  return null;
+      {expanded && shownChildren.map(child => (
+        <TreeItem key={child.id} node={child} depth={depth + 1} {...shared} />
+      ))}
+    </div>
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Main Sidebar
 // ---------------------------------------------------------------------------
-const ALL_LANGS  = ['py', 'js', 'jsx', 'ts', 'tsx', 'cpp', 'c', 'java', 'cs', 'go', 'rs', 'ipynb'];
-const ALL_TYPES  = ['function', 'class', 'interface', 'struct', 'module'];
+function toggled(set, value) {
+  const next = new Set(set);
+  if (!next.delete(value)) next.add(value);
+  return next;
+}
 
-export default function Sidebar({ nodes, selectedNodeId, onNodeSelect, workspaceName, collapsed, onToggleCollapse, width }) {
+export default function Sidebar({
+  nodes, selectedNodeId, onNodeSelect, workspaceName, collapsed, onToggleCollapse, width,
+  hiddenLangs, onHiddenLangsChange, hiddenTypes, onHiddenTypesChange,
+  showRelationships, onShowRelationshipsChange,
+}) {
   const [search, setSearch] = useState('');
   const [showFilter, setShowFilter] = useState(false);
-  const [filterLangs, setFilterLangs] = useState(new Set());
-  const [filterTypes, setFilterTypes] = useState(new Set());
 
-  const tree = useMemo(() => buildTree(nodes), [nodes]);
-
-  const toggleLang = useCallback(lang => {
-    setFilterLangs(prev => { const n = new Set(prev); n.has(lang) ? n.delete(lang) : n.add(lang); return n; });
-  }, []);
-
-  const toggleType = useCallback(type => {
-    setFilterTypes(prev => { const n = new Set(prev); n.has(type) ? n.delete(type) : n.add(type); return n; });
-  }, []);
-
+  const childrenOf = useMemo(() => groupByParent(nodes), [nodes]);
+  const files = useMemo(() => nodes.filter(n => n.type === 'file').sort(byLabel), [nodes]);
   const presentLangs = useMemo(() => {
-    const exts = new Set();
-    nodes.forEach(n => { if (n.type === 'file') exts.add(n.label.split('.').pop().toLowerCase()); });
-    return Array.from(exts).filter(e => ALL_LANGS.includes(e));
+    const exts = new Set(files.map(f => extensionOf(f.label)));
+    return Object.keys(LANGUAGES).filter(ext => exts.has(ext));
+  }, [files]);
+  const presentTypes = useMemo(() => {
+    const types = new Set(nodes.filter(isSymbol).map(n => n.type));
+    return Object.keys(NODE_TYPES).filter(type => types.has(type));
   }, [nodes]);
+
+  const hiddenCount = presentLangs.filter(l => hiddenLangs.has(l)).length
+    + presentTypes.filter(t => hiddenTypes.has(t)).length
+    + (showRelationships ? 0 : 1);
 
   // --- Collapsed state: render slim icon strip ---
   if (collapsed) {
@@ -410,7 +218,7 @@ export default function Sidebar({ nodes, selectedNodeId, onNodeSelect, workspace
           />
         </div>
         <button
-          className={`sidebar-filter-btn${showFilter ? ' sidebar-filter-btn--active' : ''}${(filterLangs.size + filterTypes.size) > 0 ? ' sidebar-filter-btn--dirty' : ''}`}
+          className={`sidebar-filter-btn${showFilter ? ' sidebar-filter-btn--active' : ''}${hiddenCount > 0 ? ' sidebar-filter-btn--dirty' : ''}`}
           onClick={() => setShowFilter(f => !f)}
           title="Filter"
           id="sidebar-filter-toggle"
@@ -418,8 +226,8 @@ export default function Sidebar({ nodes, selectedNodeId, onNodeSelect, workspace
           <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
             <path d="M6 10.5a.5.5 0 0 1 .5-.5h3a.5.5 0 0 1 0 1h-3a.5.5 0 0 1-.5-.5zm-2-3a.5.5 0 0 1 .5-.5h7a.5.5 0 0 1 0 1h-7a.5.5 0 0 1-.5-.5zm-2-3a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z" />
           </svg>
-          {(filterLangs.size + filterTypes.size) > 0 && (
-            <span className="sidebar-filter-badge">{filterLangs.size + filterTypes.size}</span>
+          {hiddenCount > 0 && (
+            <span className="sidebar-filter-badge">{hiddenCount}</span>
           )}
         </button>
       </div>
@@ -432,8 +240,8 @@ export default function Sidebar({ nodes, selectedNodeId, onNodeSelect, workspace
               <div className="sidebar-filter-section-title">LANGUAGES</div>
               {presentLangs.map(lang => (
                 <label key={lang} className="sidebar-filter-item">
-                  <input type="checkbox" checked={filterLangs.has(lang)} onChange={() => toggleLang(lang)} />
-                  <span className="sidebar-filter-dot" style={{ background: LANG_COLOURS[lang] || '#858585' }} />
+                  <input type="checkbox" checked={!hiddenLangs.has(lang)} onChange={() => onHiddenLangsChange(toggled(hiddenLangs, lang))} />
+                  <span className="sidebar-filter-dot" style={{ background: LANGUAGES[lang].color }} />
                   <span>{lang.toUpperCase()}</span>
                 </label>
               ))}
@@ -441,27 +249,35 @@ export default function Sidebar({ nodes, selectedNodeId, onNodeSelect, workspace
           )}
           <div className="sidebar-filter-section">
             <div className="sidebar-filter-section-title">SYMBOL TYPES</div>
-            {ALL_TYPES.map(type => (
+            {presentTypes.map(type => (
               <label key={type} className="sidebar-filter-item">
-                <input type="checkbox" checked={filterTypes.has(type)} onChange={() => toggleType(type)} />
-                <span className="sidebar-filter-dot" style={{ background: TYPE_COLOURS[type] || '#858585' }} />
-                <span>{type.toUpperCase()}</span>
+                <input type="checkbox" checked={!hiddenTypes.has(type)} onChange={() => onHiddenTypesChange(toggled(hiddenTypes, type))} />
+                <span className="sidebar-filter-dot" style={{ background: NODE_TYPES[type].color }} />
+                <span>{NODE_TYPES[type].label}</span>
               </label>
             ))}
+          </div>
+          <div className="sidebar-filter-section">
+            <div className="sidebar-filter-section-title">LINES</div>
+            <label className="sidebar-filter-item" title="Green lines between things that call or use each other">
+              <input type="checkbox" checked={showRelationships} onChange={() => onShowRelationshipsChange(!showRelationships)} />
+              <span className="sidebar-filter-dot" style={{ background: '#a3ff5c' }} />
+              <span>RELATIONSHIPS</span>
+            </label>
           </div>
         </div>
       )}
 
       {/* Tree */}
       <div className="sidebar-tree" id="sidebar-tree">
-        {tree.length === 0 && (
+        {files.length === 0 && (
           <div className="sidebar-empty">No symbols found.</div>
         )}
-        {tree.map((item, i) => (
+        {files.filter(f => !hiddenLangs.has(extensionOf(f.label))).map(file => (
           <TreeItem
-            key={i} item={item} depth={0}
+            key={file.id} node={file} depth={0}
+            childrenOf={childrenOf} hiddenTypes={hiddenTypes} search={search.trim().toLowerCase()}
             selectedNodeId={selectedNodeId} onNodeSelect={onNodeSelect}
-            search={search} filterLangs={filterLangs} filterTypes={filterTypes}
           />
         ))}
       </div>

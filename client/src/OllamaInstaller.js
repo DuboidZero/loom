@@ -38,23 +38,27 @@ const STATES = {
   ERROR: 'error'
 };
 
+// Must match MODEL in server/main.py, or the AI features ask for a model that
+// was never installed (server/tests/test_model.py checks this)
+export const MODEL_NAME = 'qwen2.5-coder:7b';
+const MODEL_SIZE = '~4.7GB';
+
 const PROGRESS_STAGES = {
   DOWNLOADING: { percent: 25, text: 'Downloading Ollama...' },
   INSTALLING:  { percent: 50, text: 'Installing Ollama...' },
   SERVING:     { percent: 70, text: 'Starting Ollama...' },
-  PULLING_MODEL: { percent: 85, text: 'Downloading AI model (~3GB)...' },
+  PULLING_MODEL: { percent: 85, text: `Downloading AI model (${MODEL_SIZE})...` },
   MODEL_READY: { percent: 100, text: 'AI Engine Ready!' }
 };
 
 const MODEL_ONLY_STAGES = {
   SERVING:     { percent: 30, text: 'Starting Ollama...' },
-  PULLING_MODEL: { percent: 60, text: 'Downloading AI model (~3GB)...' },
+  PULLING_MODEL: { percent: 60, text: `Downloading AI model (${MODEL_SIZE})...` },
   MODEL_READY: { percent: 100, text: 'AI Engine Ready!' }
 };
 
 const STORAGE_KEY = 'loom_ollama_installed';
-const MODEL_NAME = 'gemma4:e2b';
-const INSTALL_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
+const INSTALL_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour, for slow connections
 
 // ---------------------------------------------------------------------------
 // Detection helpers
@@ -89,14 +93,14 @@ async function checkOllamaInstalledWindows() {
   }
 }
 
-async function checkOllamaInstalled() {
+export async function checkOllamaInstalled() {
   return IS_WINDOWS ? checkOllamaInstalledWindows() : checkOllamaInstalledUnix();
 }
 
 async function checkModelInstalledUnix() {
   try {
     // Check via ollama list — works even if serve isn't running
-    const cmd = Command.create('sh', ['-c', `ollama list 2>/dev/null | grep -q '${MODEL_NAME.split(':')[0]}' && echo FOUND || echo NOT_FOUND`]);
+    const cmd = Command.create('sh', ['-c', `ollama list 2>/dev/null | awk '{print $1}' | grep -qxF '${MODEL_NAME}' && echo FOUND || echo NOT_FOUND`]);
     const output = await cmd.execute();
     if (output.stdout.trim() === 'FOUND') return true;
 
@@ -208,7 +212,7 @@ export default function OllamaInstaller({ onReady }) {
       await serveCmd.execute().catch(() => {});
 
       setProgress(50);
-      setStatusText(`Pulling model ${MODEL_NAME}... (~3GB, may take several minutes)`);
+      setStatusText(`Pulling model ${MODEL_NAME}... (${MODEL_SIZE}, may take several minutes)`);
 
       const pullCmd = Command.create('sh', ['-c', `ollama pull ${MODEL_NAME}`]);
 
@@ -441,7 +445,7 @@ try {
             <h1 className="installer-title">AI Model Required</h1>
             <p className="installer-description">
               Ollama is installed, but the AI model is missing.<br /><br />
-              This will download ~3GB for the language model.
+              This will download {MODEL_SIZE} for the language model.
             </p>
             <div className="installer-buttons">
               <button className="installer-btn-primary" onClick={handleInstall}>Download AI Model</button>

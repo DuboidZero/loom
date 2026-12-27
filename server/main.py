@@ -1,8 +1,8 @@
 import os, re, ast, json, shutil, requests, nbformat, stat, time, sys, subprocess, hashlib, logging
 from collections import defaultdict, deque
-import ahocorasick
 from datetime import datetime, timezone
 import git 
+from parsing import FileGraph, parse_python, parse_treesitter, resolve_calls, supports
 from git import Repo
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -17,7 +17,7 @@ from multiprocessing import Pool, cpu_count
 # on subsequent launches instead of re-scanning from scratch every time.
 # ---------------------------------------------------------------------------
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".loom", "graph_cache")
-CACHE_VERSION = 2  
+CACHE_VERSION = 3
 
 def _get_cache_path(repo_path: str) -> str:
     """Returns the unique cache file path for a given repo."""
@@ -74,47 +74,6 @@ def _save_cache(repo_path: str, fingerprint: str,
     except Exception as e:
         print(f"Loom: Cache save failed: {e}")
 
-# ---------------------------------------------------------------------------
-# Aho-Corasick Multi-Pattern Symbol Matcher
-#
-# Builds a DFA over all known symbol names in O(M x avgLen) time, then
-# scans each code block in a single O(C) deterministic pass with no
-# backtracking.  Handles repositories with 50 k+ unique symbols without
-# hitting compile-time or runtime limits.
-# ---------------------------------------------------------------------------
-
-def _build_ac_automaton(symbols: dict):
-    """Build and return a compiled Aho-Corasick automaton from symbol->id map."""
-    A = ahocorasick.Automaton()
-    for sym, node_id in symbols.items():
-        if sym:
-            A.add_word(sym, (sym, node_id))
-    if len(A):
-        A.make_automaton()
-    return A
-
-def _is_wc(c: str) -> bool:
-    """True if c is a valid identifier character [a-zA-Z0-9_]."""
-    return c.isalnum() or c == '_'
-
-def _find_calls_ac(code: str, current_name: str, automaton) -> list:
-    """
-    Single O(C) scan of `code` returning unique target_ids for every symbol
-    found at a word boundary (excluding self-references and duplicates).
-    """
-    seen = set()
-    hits = []
-    for end_idx, (sym, target_id) in automaton.iter(code):
-        if sym == current_name or sym in seen:
-            continue
-        start_idx = end_idx - len(sym) + 1
-        before_ok = (start_idx == 0) or not _is_wc(code[start_idx - 1])
-        after_ok  = (end_idx + 1 >= len(code)) or not _is_wc(code[end_idx + 1])
-        if before_ok and after_ok:
-            seen.add(sym)
-            hits.append(target_id)
-    return hits
-
 app = FastAPI()
 # Only the Loom window may call this server. Browsers attach an Origin header
 # that web pages cannot forge, so any other website is turned away.
@@ -143,7 +102,7 @@ if not OLLAMA_BASE.startswith("http"):
     OLLAMA_BASE = f"http://{OLLAMA_BASE}"
 
 OLLAMA_URL = f"{OLLAMA_BASE}/api/chat"
-MODEL = "qwen2.5-coder:7b"
+MODEL = "qwen2.5-coder:7b"  # also in client/src/OllamaInstaller.js, which installs it
 
 # Directories to ignore during scanning (static baseline)
 IGNORE_DIRS = {
@@ -344,7 +303,6 @@ except Exception:
     pass
 
 # --- Global Graph State ---
-global_symbols = {}       # Map of symbol name -> node ID
 call_graph = {}           # Forward edges: caller -> [callees]
 reverse_call_graph = {}   # Reverse edges: callee -> [callers]
 all_nodes = []            # List of all node objects for lookup
@@ -370,6 +328,22 @@ def _is_ollama_alive() -> bool:
         return r.status_code == 200
     except Exception:
         return False
+
+
+def _lean(nodes: list) -> list:
+    """
+    Nodes without their source, for the renderer. Full source stays in server
+    memory and the on-disk cache for AI analysis and call-flow queries.
+    """
+    return [{k: v for k, v in n.items() if k not in ("code", "refs")} for n in nodes]
+
+
+def _link_calls(nodes: list) -> list:
+    """Resolves call links, then drops the reference lists they came from."""
+    links = resolve_calls(nodes)
+    for node in nodes:
+        node.pop("refs", None)
+    return links
 
 
 def _rebuild_nodes_by_id() -> None:
@@ -407,119 +381,9 @@ _TYPE_LABEL_MAP: dict[str, str] = {
 }
 
 # Languages whose blocks are terminated with `end` instead of `}`.
-_END_BLOCK_LANGS: frozenset = frozenset({"ruby", "elixir", "lua"})
+_END_BLOCK_LANGS: frozenset = frozenset({"elixir"})
 
 COMPILED_PATTERNS: dict = {
-    # -------------------------------------------------------------------------
-    # JavaScript / TypeScript
-    # Captures: named `function` declarations AND `const/let/var name = ... =>`
-    # -------------------------------------------------------------------------
-    "js_ts": {
-        "function": re.compile(
-            r'(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\('
-        ),
-        "arrow": re.compile(
-            r'(?:export\s+)?(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)'
-            r'\s*=\s*(?:async\s*)?(?:\([^)]{0,300}\)|[a-zA-Z_$][a-zA-Z0-9_$]*)\s*=>'
-        ),
-        "class":     re.compile(r'(?:export\s+(?:default\s+)?)?class\s+([a-zA-Z_$][a-zA-Z0-9_$]*)'),
-        "interface": re.compile(r'interface\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*(?:extends\b[^{]*)?\{'),
-        "struct":    re.compile(r'type\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*\{'),
-    },
-    # -------------------------------------------------------------------------
-    # C / C++
-    # -------------------------------------------------------------------------
-    "cpp_c": {
-        "function": re.compile(
-            r'(?:[\w:<>]+\s+)+(?:\*|&)?\s*([a-zA-Z_][\w:]*)\s*\([^)]*\)\s*\{'
-        ),
-        "class":  re.compile(r'class\s+([a-zA-Z0-9_]+)'),
-        "struct": re.compile(r'struct\s+([a-zA-Z0-9_]+)\s*\{'),
-        "module": re.compile(r'namespace\s+([a-zA-Z0-9_]+)\s*\{'),
-    },
-    # -------------------------------------------------------------------------
-    # Java / C#
-    # -------------------------------------------------------------------------
-    "java_cs": {
-        "function":  re.compile(r'[\w<>]+\s+([a-zA-Z_][\w]*)\s*\([^)]*\)\s*\{'),
-        "class":     re.compile(r'(?:abstract\s+|final\s+)?class\s+([a-zA-Z0-9_]+)'),
-        "interface": re.compile(r'interface\s+([a-zA-Z0-9_]+)\s*\{'),
-    },
-    # -------------------------------------------------------------------------
-    # Go — also captures method receivers: func (r *Receiver) Name(
-    # -------------------------------------------------------------------------
-    "go": {
-        "function":  re.compile(r'func\s+(?:\([^)]*\)\s+)?([a-zA-Z0-9_]+)\s*\('),
-        "interface": re.compile(r'type\s+([a-zA-Z0-9_]+)\s+interface'),
-        "struct":    re.compile(r'type\s+([a-zA-Z0-9_]+)\s+struct'),
-    },
-    # -------------------------------------------------------------------------
-    # Rust
-    # -------------------------------------------------------------------------
-    "rust": {
-        "function":  re.compile(r'(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)'),
-        "interface": re.compile(r'trait\s+([a-zA-Z0-9_]+)'),
-        "class":     re.compile(r'(?:struct|enum)\s+([a-zA-Z0-9_]+)'),
-        "module":    re.compile(r'mod\s+([a-zA-Z0-9_]+)'),
-    },
-    # -------------------------------------------------------------------------
-    # Ruby
-    # -------------------------------------------------------------------------
-    "ruby": {
-        "function": re.compile(r'def\s+(?:self\.)?([a-zA-Z_][a-zA-Z0-9_?!]*)'),
-        "class":    re.compile(r'class\s+([A-Z][a-zA-Z0-9_:]*)'),
-        "module":   re.compile(r'module\s+([A-Z][a-zA-Z0-9_:]*)'),
-    },
-    # -------------------------------------------------------------------------
-    # PHP
-    # -------------------------------------------------------------------------
-    "php": {
-        "function":  re.compile(
-            r'(?:(?:public|private|protected|static|abstract|final)\s+)*'
-            r'function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\('
-        ),
-        "class":     re.compile(r'(?:abstract\s+|final\s+)?class\s+([a-zA-Z_][a-zA-Z0-9_]*)'),
-        "interface": re.compile(r'interface\s+([a-zA-Z_][a-zA-Z0-9_]*)'),
-        "struct":    re.compile(r'trait\s+([a-zA-Z_][a-zA-Z0-9_]*)'),
-    },
-    # -------------------------------------------------------------------------
-    # Swift
-    # -------------------------------------------------------------------------
-    "swift": {
-        "function": re.compile(
-            r'(?:(?:public|private|internal|open|fileprivate|static|class|mutating|override|final)\s+)*'
-            r'func\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:<[^>]*>)?\s*\('
-        ),
-        "class":     re.compile(r'(?:final\s+)?class\s+([a-zA-Z_][a-zA-Z0-9_]*)'),
-        "struct":    re.compile(r'struct\s+([a-zA-Z_][a-zA-Z0-9_]*)'),
-        "interface": re.compile(r'protocol\s+([a-zA-Z_][a-zA-Z0-9_]*)'),
-        "module":    re.compile(r'extension\s+([a-zA-Z_][a-zA-Z0-9_]*)'),
-    },
-    # -------------------------------------------------------------------------
-    # Kotlin
-    # -------------------------------------------------------------------------
-    "kotlin": {
-        "function": re.compile(
-            r'(?:(?:public|private|protected|internal|suspend|inline|operator|override|open)\s+)*'
-            r'fun\s+(?:<[^>]*>\s*)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\('
-        ),
-        "class": re.compile(
-            r'(?:data\s+|sealed\s+|abstract\s+|open\s+|enum\s+)?class\s+([a-zA-Z_][a-zA-Z0-9_]*)'
-        ),
-        "interface": re.compile(r'interface\s+([a-zA-Z_][a-zA-Z0-9_]*)'),
-        "module":    re.compile(r'object\s+([a-zA-Z_][a-zA-Z0-9_]*)'),
-    },
-    # -------------------------------------------------------------------------
-    # Dart
-    # -------------------------------------------------------------------------
-    "dart": {
-        "function": re.compile(
-            r'(?:static\s+)?(?:Future<[^>]+>|Stream<[^>]+>|void|bool|int|double|String'
-            r'|List|Map|[A-Z][a-zA-Z0-9_<>?,\s]*)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:<[^>]*>)?\s*\('
-        ),
-        "class":     re.compile(r'(?:abstract\s+)?class\s+([a-zA-Z_][a-zA-Z0-9_]*)'),
-        "interface": re.compile(r'mixin\s+([a-zA-Z_][a-zA-Z0-9_]*)'),
-    },
     # -------------------------------------------------------------------------
     # Elixir — defp (private) treated same as def
     # -------------------------------------------------------------------------
@@ -527,13 +391,6 @@ COMPILED_PATTERNS: dict = {
         "function":  re.compile(r'defp?\s+([a-zA-Z_][a-zA-Z0-9_?!]*)\s*\('),
         "module":    re.compile(r'defmodule\s+([A-Z][a-zA-Z0-9_.]*)\s+do'),
         "interface": re.compile(r'defprotocol\s+([A-Z][a-zA-Z0-9_.]*)\s+do'),
-    },
-    # -------------------------------------------------------------------------
-    # Lua
-    # -------------------------------------------------------------------------
-    "lua": {
-        "function": re.compile(r'(?:local\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_.]*)\s*\('),
-        "arrow":    re.compile(r'([a-zA-Z_][a-zA-Z0-9_.]*)\s*=\s*function\s*\('),
     },
     # -------------------------------------------------------------------------
     # Zig
@@ -552,14 +409,6 @@ COMPILED_PATTERNS: dict = {
         ),
         "module":    re.compile(r'object\s+([a-zA-Z_][a-zA-Z0-9_$]*)'),
         "interface": re.compile(r'trait\s+([a-zA-Z_][a-zA-Z0-9_$]*)'),
-    },
-    # -------------------------------------------------------------------------
-    # Bash / Shell
-    # -------------------------------------------------------------------------
-    "bash": {
-        "function": re.compile(
-            r'(?:function\s+)?([a-zA-Z_][a-zA-Z0-9_-]*)\s*\(\s*\)\s*\{'
-        ),
     },
     # -------------------------------------------------------------------------
     # R
@@ -720,67 +569,49 @@ def extract_end_block(source: str, start_index: int) -> str:
     return '\n'.join(lines_collected)
 
 
-def parse_regex_structure(source: str, rel_path: str, file_id: str, lang_key: str) -> tuple:
-    """
-    Parses source code using compiled regex patterns.
-    Handles any language in COMPILED_PATTERNS.
+_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+_KEYWORD_SKIP = frozenset({
+    'if', 'for', 'while', 'return', 'switch', 'template',
+    'public', 'private', 'protected', 'static', 'void',
+    'new', 'delete', 'throw', 'catch', 'try', 'import',
+    'export', 'from', 'const', 'let', 'var',
+})
 
-    Key improvements over the previous version:
-    - Uses _TYPE_LABEL_MAP so 'interface', 'struct', 'module' get correct types
-      instead of blindly falling through to 'function'.
-    - Picks the first non-None capture group, supporting patterns with
-      alternation (e.g. bash: `func name()` vs `name()`).
-    - Deduplicates nodes by nid to prevent double-entries from overlapping
-      patterns (e.g. arrow + function both matching the same identifier).
-    - Dispatches to extract_end_block for end-keyword languages (Ruby/Elixir/Lua)
-      and extract_code_block for brace-delimited languages.
+def parse_regex_structure(source: str, lang_key: str, graph: FileGraph) -> None:
     """
-    nodes: list = []
-    links: list = []
-    found_symbols: dict = {}
-    seen_nids: set = set()
-    rules = COMPILED_PATTERNS.get(lang_key, {})
+    Parses source code using compiled regex patterns, for languages without a
+    tree-sitter definition. Finds names but not nesting, so repeats are taken
+    to be overlapping patterns matching the same symbol twice.
+    """
     extractor = extract_end_block if lang_key in _END_BLOCK_LANGS else extract_code_block
-
-    _KEYWORD_SKIP = frozenset({
-        'if', 'for', 'while', 'return', 'switch', 'template',
-        'public', 'private', 'protected', 'static', 'void',
-        'new', 'delete', 'throw', 'catch', 'try', 'import',
-        'export', 'from', 'const', 'let', 'var',
-    })
-
-    for type_label, compiled_pattern in rules.items():
+    seen: set = set()
+    for type_label, compiled_pattern in COMPILED_PATTERNS.get(lang_key, {}).items():
         node_type = _TYPE_LABEL_MAP.get(type_label, 'function')
         for match in compiled_pattern.finditer(source):
             # Support patterns with multiple capture groups (pick first non-None)
             name = next((g for g in match.groups() if g is not None), None)
-            if not name or name in _KEYWORD_SKIP:
+            if not name or name in _KEYWORD_SKIP or (node_type, name) in seen:
                 continue
-            nid = f"{node_type}:{rel_path}:{name}"
-            if nid in seen_nids:
-                continue
-            seen_nids.add(nid)
-            found_symbols[name] = nid
-            nodes.append({
-                'id': nid,
-                'label': f'{name}()' if node_type == 'function' else name,
-                'type': node_type,
-                'code': extractor(source, match.start()),
-            })
-            links.append({'source': file_id, 'target': nid})
-    return nodes, links, found_symbols
+            seen.add((node_type, name))
+            code = extractor(source, match.start())
+            line = source.count('\n', 0, match.start()) + 1
+            symbol = graph.add(node_type, name, graph.root, code, line, line + code.count('\n'))
+            symbol.node["refs"].extend(set(_IDENTIFIER.findall(code)) - {name})
+
+# Languages without a tree-sitter definition
+_REGEX_LANGS = {
+    '.ex': 'elixir', '.exs': 'elixir', '.zig': 'zig', '.scala': 'scala',
+    '.r': 'r', '.pl': 'perl', '.pm': 'perl',
+}
 
 def parse_file_structure(file_path: str, base_path: str) -> tuple:
     """
-    Parses a single file to extract its code structure (nodes) and links.
-    - Python / Jupyter: full AST parse (exact line ranges, decorator info).
-    - All other supported languages: regex-based via parse_regex_structure.
+    Parses a single file into (nodes, links), starting with the file's own node.
+    Python uses `ast`, most languages use tree-sitter, the rest use regex.
     """
-    nodes, links = [], []
-    found_symbols: dict = {}
     rel_path = os.path.relpath(file_path, base_path).replace('\\', '/')
     file_id = f'file:{rel_path}'
-    nodes.append({'id': file_id, 'label': os.path.basename(rel_path), 'type': 'file', 'path': rel_path})
+    file_node = {'id': file_id, 'label': os.path.basename(rel_path), 'type': 'file', 'path': rel_path}
 
     try:
         with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
@@ -791,74 +622,25 @@ def parse_file_structure(file_path: str, base_path: str) -> tuple:
                 )
             else:
                 source = f.read()
-        nodes[0]['code'] = source
+        file_node['code'] = source
     except Exception:
-        return nodes, links, found_symbols
+        return [file_node], []
 
     ext = os.path.splitext(file_path)[1].lower()
-
-    def _regex(lang_key: str) -> None:
-        n, l, s = parse_regex_structure(source, rel_path, file_id, lang_key)
-        nodes.extend(n); links.extend(l); found_symbols.update(s)
-
-    if ext in ('.py', '.ipynb'):
-        try:
-            tree = ast.parse(source)
-            lines = source.splitlines()
-            for item in ast.walk(tree):
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    itype = 'function' if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) else 'class'
-                    decorator_info = ''
-                    if hasattr(item, 'decorator_list') and item.decorator_list:
-                        for dec in item.decorator_list:
-                            if isinstance(dec, ast.Call) and hasattr(dec.func, 'attr'):
-                                decorator_info = f'[@{dec.func.attr}] '
-                    display_name = f'{decorator_info}{item.name}'
-                    nid = f'{itype}:{rel_path}:{item.name}'
-                    found_symbols[item.name] = nid
-                    nodes.append({
-                        'id': nid, 'label': display_name, 'type': itype,
-                        'code': '\n'.join(lines[item.lineno - 1: item.end_lineno])
-                    })
-                    links.append({'source': file_id, 'target': nid})
-        except Exception:
-            pass
-    # --- JavaScript / TypeScript ---
-    elif ext in ('.js', '.jsx', '.ts', '.tsx'):  _regex('js_ts')
-    # --- C / C++ ---
-    elif ext in ('.c', '.cpp', '.h', '.hpp'):    _regex('cpp_c')
-    # --- Java / C# ---
-    elif ext in ('.java', '.cs'):                _regex('java_cs')
-    # --- Go ---
-    elif ext == '.go':                           _regex('go')
-    # --- Rust ---
-    elif ext == '.rs':                           _regex('rust')
-    # --- Ruby ---
-    elif ext == '.rb':                           _regex('ruby')
-    # --- PHP ---
-    elif ext == '.php':                          _regex('php')
-    # --- Swift ---
-    elif ext == '.swift':                        _regex('swift')
-    # --- Kotlin ---
-    elif ext in ('.kt', '.kts'):                 _regex('kotlin')
-    # --- Dart ---
-    elif ext == '.dart':                         _regex('dart')
-    # --- Elixir ---
-    elif ext in ('.ex', '.exs'):                 _regex('elixir')
-    # --- Lua ---
-    elif ext == '.lua':                          _regex('lua')
-    # --- Zig ---
-    elif ext == '.zig':                          _regex('zig')
-    # --- Scala ---
-    elif ext == '.scala':                        _regex('scala')
-    # --- Bash / Shell ---
-    elif ext in ('.sh', '.bash'):                _regex('bash')
-    # --- R ---
-    elif ext == '.r':                            _regex('r')
-    # --- Perl ---
-    elif ext in ('.pl', '.pm'):                  _regex('perl')
-
-    return nodes, links, found_symbols
+    graph = FileGraph(rel_path, file_id)
+    try:
+        if ext in ('.py', '.ipynb'):
+            parse_python(source, graph)
+        elif supports(ext):
+            parse_treesitter(source, ext, graph)
+        elif ext in _REGEX_LANGS:
+            parse_regex_structure(source, _REGEX_LANGS[ext], graph)
+    except SyntaxError:
+        pass  # Python 2 or a broken file: show it without symbols
+    except Exception:
+        logger.exception("Loom: could not parse %s", rel_path)
+    nodes, links = graph.finish()
+    return [file_node, *nodes], links
 
 def process_file_wrapper(args):
     file_path, base_path = args
@@ -875,11 +657,10 @@ async def map_repo(path: str):
     3. Resolves cross-file references to build call edges.
     4. Detects Strongly Connected Components (SCCs) to handle cycles.
     """
-    global global_symbols, call_graph, reverse_call_graph, all_nodes, current_repo_path, all_links, scc_map, scc_members
+    global call_graph, reverse_call_graph, all_nodes, current_repo_path, all_links, scc_map, scc_members
     safe_path = _resolve_repo_path(path)
     if safe_path is None:
         return {"error": _PATH_NOT_ALLOWED}
-    global_symbols = {} 
     call_graph = {}
     reverse_call_graph = {}
     local_all_nodes = []
@@ -897,7 +678,6 @@ async def map_repo(path: str):
     if cached:
         print(f"Loom: Cache HIT for {clean_path} ({len(file_paths)} files)")
         # Reset globals before restoring from cache to avoid stale state
-        global_symbols = {}
         call_graph = {}
         reverse_call_graph = {}
         scc_map.clear()
@@ -910,14 +690,8 @@ async def map_repo(path: str):
         # JSON stores keys as strings; convert back to int
         for k, v in cached["scc_members"].items():
             scc_members[int(k)] = v
-        # Rebuild global_symbols from nodes for any later use
-        for node in all_nodes:
-            if node.get("type") in ("function", "class", "interface", "struct", "module"):
-                name = node["label"].replace("()", "").split("] ")[-1]
-                global_symbols[name] = node["id"]
         _rebuild_nodes_by_id()
-        lean_cached = [{k: v for k, v in n.items() if k != "code"} for n in all_nodes]
-        return {"nodes": lean_cached, "links": all_links}
+        return {"nodes": _lean(all_nodes), "links": all_links}
 
     print(f"Loom: Cache MISS — full scan of {len(file_paths)} files")
 
@@ -926,25 +700,13 @@ async def map_repo(path: str):
         with Pool(processes=num_workers) as pool:
             results = pool.map(process_file_wrapper, file_paths)
 
-        for n, l, s in results:
+        for n, l in results:
             local_all_nodes.extend(n)
             all_links.extend(l)
-            global_symbols.update(s)
             if n:
                 all_links.append({"source": "repo-root", "target": n[0]["id"]})
 
-    # -----------------------------------------------------------------------
-    # Edge resolution — Aho-Corasick DFA, O(M x avgLen + N x C)
-    # No regex size limit, no NFA backtracking.  Handles 50k+ symbol repos.
-    # -----------------------------------------------------------------------
-    if global_symbols:
-        automaton = _build_ac_automaton(global_symbols)
-        for node in local_all_nodes:
-            if not node.get("code") or node["type"] not in ("function", "class"):
-                continue
-            current_name = node["label"].replace("()", "").split("] ")[-1]
-            for target_id in _find_calls_ac(node["code"], current_name, automaton):
-                all_links.append({"source": node["id"], "target": target_id, "type": "call"})
+    all_links.extend(_link_calls(local_all_nodes))
 
     # Build forward and reverse adjacency lists (O(n), deduped via sets)
     call_graph, reverse_call_graph = _build_adjacency_lists(all_links)
@@ -961,13 +723,7 @@ async def map_repo(path: str):
                 call_graph, reverse_call_graph,
                 scc_map, scc_members)
 
-    # Strip the `code` field before sending to the frontend.  The renderer
-    # only needs structural metadata (id, label, type, path); full source
-    # bodies are retained in server memory and the on-disk cache for AI
-    # analysis and call-flow queries.
-    lean_nodes = [{k: v for k, v in n.items() if k != "code"} for n in local_all_nodes]
-
-    # Cap call edges sent to the renderer.  AC correctly finds every call
+    # Cap call edges sent to the renderer.  Linking finds every call
     # reference in the codebase, which can reach hundreds of thousands of
     # edges on large repositories.  Sending all of them at once overwhelms
     # the WebGL force-simulation and crashes the browser tab.
@@ -978,7 +734,7 @@ async def map_repo(path: str):
     if len(call_links) > MAX_FRONTEND_LINKS:
         print(f"Loom: Capping call links {len(call_links)} -> {MAX_FRONTEND_LINKS} for frontend")
         call_links = call_links[:MAX_FRONTEND_LINKS]
-    return {"nodes": lean_nodes, "links": struct_links + call_links}
+    return {"nodes": _lean(local_all_nodes), "links": struct_links + call_links}
 
 
 def detect_sccs(cg: dict) -> tuple:
@@ -1067,7 +823,7 @@ def map_repo_stream(path: str):
     keeping the event loop free for other requests during the scan.
     """
     def generate():
-        global global_symbols, call_graph, reverse_call_graph
+        global call_graph, reverse_call_graph
         global all_nodes, current_repo_path, all_links, scc_map, scc_members
 
         safe_path = _resolve_repo_path(path)
@@ -1076,7 +832,6 @@ def map_repo_stream(path: str):
             return
 
         # Reset all global graph state
-        global_symbols = {}
         call_graph = {}
         reverse_call_graph = {}
         scc_map = {}
@@ -1102,7 +857,6 @@ def map_repo_stream(path: str):
         cached = _try_load_cache(clean_path, fingerprint)
         if cached:
             # Reset globals before restoring from cache to avoid stale state
-            global_symbols = {}
             call_graph = {}
             reverse_call_graph = {}
             scc_map.clear()
@@ -1114,10 +868,6 @@ def map_repo_stream(path: str):
             scc_map.update(cached["scc_map"])
             for k, v in cached["scc_members"].items():
                 scc_members[int(k)] = v
-            for node in all_nodes_c:
-                if node.get("type") in ("function", "class", "interface", "struct", "module"):
-                    name = node["label"].replace("()", "").split("] ")[-1]
-                    global_symbols[name] = node["id"]
             all_nodes = all_nodes_c
             all_links = all_links_c
             _rebuild_nodes_by_id()
@@ -1148,13 +898,12 @@ def map_repo_stream(path: str):
         if file_paths:
             num_workers = min(cpu_count(), len(file_paths))
             with Pool(processes=num_workers) as pool:
-                for n, l, s in pool.imap_unordered(process_file_wrapper, file_paths, chunksize=4):
+                for n, l in pool.imap_unordered(process_file_wrapper, file_paths, chunksize=4):
                     local_all_nodes.extend(n)
                     all_links.extend(l)
-                    global_symbols.update(s)
                     if n:  # link file to repo root
                         all_links.append({"source": "repo-root", "target": n[0]["id"]})
-                    batch_nodes.extend(n)
+                    batch_nodes.extend({k: v for k, v in x.items() if k != "refs"} for x in n)
                     batch_links.extend(l)
                     files_done += 1
 
@@ -1171,18 +920,9 @@ def map_repo_stream(path: str):
         # Signal that Phase 2 (edge resolution) is starting
         yield f"data: {json.dumps({'type': 'status', 'message': 'Resolving call edges...'})}\n\n"
 
-        # --- Phase 2: Aho-Corasick edge resolution, stream links in chunks ---
-        call_links = []
-        if global_symbols:
-            automaton = _build_ac_automaton(global_symbols)
-            for node in local_all_nodes:
-                if not node.get("code") or node["type"] not in ("function", "class"):
-                    continue
-                current_name = node["label"].replace("()", "").split("] ")[-1]
-                for target_id in _find_calls_ac(node["code"], current_name, automaton):
-                    lnk = {"source": node["id"], "target": target_id, "type": "call"}
-                    call_links.append(lnk)
-                    all_links.append(lnk)
+        # --- Phase 2: resolve calls, stream links in chunks ---
+        call_links = _link_calls(local_all_nodes)
+        all_links.extend(call_links)
 
         MAX_FRONTEND_LINKS = 50_000
         if len(call_links) > MAX_FRONTEND_LINKS:
@@ -2141,37 +1881,47 @@ async def chat(req: ChatRequest):
     return StreamingResponse(generate(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
-@app.post("/clear-cache")
-async def clear_cache():
+@app.get("/ollama-status")
+def ollama_status():
+    # A sync `def`, so the check runs in a thread and does not block others
+    return {"running": _is_ollama_alive()}
+
+@app.post("/close-workspace")
+async def close_workspace():
     """
-    Fully resets Loom state:
-    1. Deletes all on-disk graph JSON cache files from CACHE_DIR.
-    2. Wipes the GitHub clone temp directory.
-    3. Clears all in-memory graph globals.
-    Useful for switching repositories cleanly.
+    Forgets the open repository and deletes its temporary GitHub clone.
+    Cached graphs are kept, so reopening it is instant.
     """
-    global call_graph, reverse_call_graph, all_nodes, scc_map, scc_members, _nodes_by_id
+    global call_graph, reverse_call_graph, all_nodes, all_links, scc_map, scc_members, _nodes_by_id, current_repo_path
+    call_graph = {}
+    reverse_call_graph = {}
+    all_nodes = []
+    all_links = []
+    scc_map = {}
+    scc_members = {}
+    _nodes_by_id = {}
+    current_repo_path = ""
     try:
-        # 1. Delete on-disk cache JSON files
-        disk_deleted = 0
-        if os.path.exists(CACHE_DIR):
-            for fname in os.listdir(CACHE_DIR):
-                if fname.endswith(".json"):
-                    os.remove(os.path.join(CACHE_DIR, fname))
-                    disk_deleted += 1
-        # 2. Wipe GitHub clone temp dir
         force_rmtree(TEMP_REPO_DIR)
-        # 3. Reset in-memory state
-        call_graph = {}
-        reverse_call_graph = {}
-        all_nodes = []
-        scc_map = {}
-        scc_members = {}
-        _nodes_by_id = {}
-        return {"status": "success", "message": f"Cleared {disk_deleted} cache file(s) and reset graph state."}
-    except Exception as e:
-        logger.exception("CodeQL(CodeQL): clear_cache failed")
-        return {"status": "error", "message": "Failed to clear cache."}
+    except OSError:
+        logger.exception("Loom: could not delete the temporary clone")
+    return {"status": "ok"}
+
+@app.delete("/graph-cache")
+async def purge_graph_cache():
+    """Deletes the cached graph of every repository. The open graph stays."""
+    deleted = freed = 0
+    try:
+        for entry in os.scandir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else ():
+            if entry.is_file() and entry.name.endswith(".json"):
+                size = entry.stat().st_size
+                os.remove(entry.path)
+                deleted += 1
+                freed += size
+        return {"status": "ok", "deleted": deleted, "freed": freed}
+    except OSError:
+        logger.exception("Loom: purging the graph cache failed")
+        return {"status": "error", "message": "Could not delete the graph cache."}
 
 class ExportRequest(BaseModel):
     node_ids: list[str] = []  # Empty = full graph, otherwise subgraph
@@ -2218,7 +1968,7 @@ async def export_graph(req: ExportRequest = None):
     # Format to canonical schema
     formatted_nodes = []
     for node in export_nodes:
-        if node.get("type") in ["function", "class", "interface", "struct"]:
+        if node.get("type") not in ("root", "file"):
             parts = node["id"].split(":")
             file_path = parts[1] if len(parts) >= 2 else ""
             formatted_nodes.append({

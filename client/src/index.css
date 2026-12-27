@@ -900,14 +900,6 @@ canvas {
   color: #ccc;
 }
 
-.tree-row--class {
-  color: #4EC9B0;
-}
-
-.tree-row--symbol {
-  color: #ccc;
-}
-
 .tree-chevron {
   width: 16px;
   display: flex;
@@ -930,22 +922,6 @@ canvas {
   white-space: nowrap;
   font-size: 13px;
   line-height: 22px;
-}
-
-.tree-label--function {
-  color: #DCDCAA;
-}
-
-.tree-label--class {
-  color: #4EC9B0;
-}
-
-.tree-label--interface {
-  color: #C792EA;
-}
-
-.tree-label--struct {
-  color: #56B6C2;
 }
 
 .tree-badge {
@@ -1487,7 +1463,7 @@ canvas {
 }
 
 /* Fix markdown spacing inside bubbles */
-.chat-message.assistant .chat-bubble p:last-child { margin-bottom: 0; }
+.chat-bubble p:last-child { margin-bottom: 0 !important; } /* over the inline paragraph margin */
 .chat-message.assistant .chat-bubble p:first-child { margin-top: 0; }
 .chat-message.assistant .chat-bubble pre { 
   background: var(--bg-primary);
@@ -1591,6 +1567,17 @@ canvas {
   font-family: var(--font-mono);
   cursor: pointer;
   transition: all var(--transition-fast);
+}
+
+.chat-notice-actions {
+  display: flex;
+  gap: var(--space-sm);
+  margin-top: var(--space-md);
+}
+
+.chat-notice-steps {
+  margin: var(--space-sm) 0 0;
+  padding-left: var(--space-xl);
 }
 
 .chat-suggestion-btn:hover {
