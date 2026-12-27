@@ -3,7 +3,7 @@
  * the SVG export all read from here.
  *
  * Symbol colours were picked to stay apart from each other and from the
- * selected, root, cycle and git status colours.
+ * selected, root and cycle colours.
  */
 export const NODE_TYPES = {
   class:     { label: 'CLASSES',    color: '#4EC9B0' },

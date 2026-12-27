@@ -1,4 +1,4 @@
-import os, re, ast, json, shutil, requests, nbformat, stat, time, sys, subprocess, hashlib, logging
+import os, re, ast, json, shutil, requests, nbformat, stat, time, sys, hashlib, logging
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 import git 
@@ -217,15 +217,6 @@ def _collect_files(repo_path: str) -> list:
             if os.path.splitext(file)[1].lower() in VALID_EXTS:
                 file_paths.append((os.path.join(root, file), repo_path))
     return file_paths
-
-
-def _is_within_path(path: str, root: str) -> bool:
-    """Returns True when `path` is inside `root` after realpath normalization."""
-    try:
-        return os.path.commonpath([os.path.realpath(path), os.path.realpath(root)]) == os.path.realpath(root)
-    except ValueError:
-        # Different drives on Windows can raise ValueError.
-        return False
 
 
 def _allowed_roots() -> list:
@@ -1815,10 +1806,6 @@ async def chat(req: ChatRequest):
                 neighbors_text = f"\n## Graph Context ({perspective} call graph)\n"
                 neighbors_text += '\n'.join(f'- `{n}`' for n in nodes_list[:15])
 
-            git_text = ''
-            if ctx.get('gitStatus'):
-                git_text = f"\n## Git Status\nThis file has uncommitted changes: `{ctx['gitStatus']}`\n"
-
             # Assemble: role + principles + evidence
             system_prompt = (
                 "You are a code intelligence assistant embedded in Loom.\n\n"
@@ -1838,7 +1825,6 @@ async def chat(req: ChatRequest):
             system_prompt += neighbors_text
             system_prompt += caller_text
             system_prompt += callee_text
-            system_prompt += git_text
 
             # Build messages array: System prompt + trimmed conversation history
             # Trim BEFORE prepending system message so the system message is never
@@ -1926,9 +1912,6 @@ async def purge_graph_cache():
 class ExportRequest(BaseModel):
     node_ids: list[str] = []  # Empty = full graph, otherwise subgraph
 
-class GitStatusRequest(BaseModel):
-    repo_path: str
-
 @app.post("/export-graph")
 async def export_graph(req: ExportRequest = None):
     """
@@ -1992,99 +1975,6 @@ async def export_graph(req: ExportRequest = None):
         "nodes": formatted_nodes,
         "edges": formatted_edges
     }
-
-@app.post("/git-status")
-async def git_status(req: GitStatusRequest):
-    """
-    Returns Git working-tree status for files in the repository.
-    Maps file status (M/A/D) to graph node IDs.
-    """
-    repo_path = _resolve_repo_path(req.repo_path)
-    if repo_path is None:
-        return {"is_git_repo": False, "status": {}, "error": _PATH_NOT_ALLOWED}
-    if current_repo_path and not _is_within_path(repo_path, os.path.realpath(current_repo_path)):
-        return {"is_git_repo": False, "status": {}, "error": "Path outside current repository"}
-    
-    # Check if directory is a git repository
-    git_dir = os.path.join(repo_path, ".git")
-    if not os.path.exists(git_dir):
-        return {"is_git_repo": False, "status": {}}
-    
-    try:
-        result = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            timeout=10
-        )
-        
-        if result.returncode != 0:
-            return {"is_git_repo": False, "status": {}, "error": result.stderr}
-        
-
-
-        # Parse output: XY PATH format
-        file_status = {}
-        for line in result.stdout.strip().split("\n"):
-            if not line:
-                continue
-            status_code = line[:2].strip()
-            file_path = line[3:].strip()
-            
-            # Handle renamed files (format: old -> new)
-            if " -> " in file_path:
-                file_path = file_path.split(" -> ")[1]
-            
-            # Map to M/A/D
-            if "D" in status_code:
-                file_status[file_path] = "D"
-            elif "A" in status_code or status_code == "??":
-                file_status[file_path] = "A"
-            elif "M" in status_code or status_code:
-                file_status[file_path] = "M"
-        
-        # Map file paths to node IDs
-        node_status = {}
-        for node in all_nodes:
-            node_id = node.get("id", "")
-            node_label = node.get("label", "")
-            
-            # Extract file path from node ID (format: type:filepath:name)
-            node_file = ""
-            if ":" in node_id:
-                parts = node_id.split(":")
-                if len(parts) >= 2:
-                    node_file = parts[1].replace("\\", "/")
-            
-            # Also check node label for file nodes
-            if node.get("type") == "file":
-                node_file = node_label
-            
-            if not node_file:
-                continue
-                
-            # Normalize the node file path for comparison
-            node_file_normalized = node_file.replace("\\", "/")
-            
-            # Check if this file matches any status file
-            for status_file, status in file_status.items():
-                status_file_normalized = status_file.replace("\\", "/")
-                
-                # Match if: exact match, ends with slash+file, or file is contained in node path
-                if (node_file_normalized == status_file_normalized or 
-                    node_file_normalized.endswith("/" + status_file_normalized) or
-                    status_file_normalized in node_file_normalized):
-                    node_status[node_id] = status
-                    break
-        
-        return {"is_git_repo": True, "status": node_status}
-        
-    except subprocess.TimeoutExpired:
-        return {"is_git_repo": True, "status": {}, "error": "Git command timed out"}
-    except Exception as e:
-        logger.exception("CodeQL(CodeQL): git_status failed")
-        return {"is_git_repo": False, "status": {}, "error": "Unable to read git status."}
 
 if __name__ == "__main__":
     import multiprocessing

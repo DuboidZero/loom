@@ -81,7 +81,7 @@ Understanding a new codebase used to take days. With Loom, it takes minutes.
 | 📤 **JSON & SVG Export** | Export the full call graph as structured JSON for downstream tooling, or as SVG. |
 | ⚡ **Graph Caching** | Large repos are cached after the first scan. Subsequent loads are instant. |
 | 🌐 **Multi-language Support** | Broad language support, including Python, JavaScript/TypeScript, Go, Rust, Java, C/C++, C#, and more. |
-| 🤖 **AI Code Assistant** | Ask questions about any selected node. The AI receives additional context: source, callers, callees, and git status. |
+| 🤖 **AI Code Assistant** | Ask questions about any selected node. The AI receives additional context: source, callers and callees. |
 
 ---
 
@@ -270,7 +270,6 @@ If you have [Ollama](https://ollama.com) running locally, Loom includes an AI as
 - Up to 3 caller function bodies
 - The direct callee body
 - Call graph relationships
-- Git status of the file
 - Your full conversation history
 
 It's a useful tool for getting oriented in unfamiliar code. It is not the point of Loom.

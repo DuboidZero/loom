@@ -40,7 +40,6 @@ function TopMenuBar({
   onOpenFolder, onOpenGithub, onCloseWorkspace,
   view, callPerspective, setCallPerspective,
   filterState, setFilterState,
-  gitOverlayEnabled, setGitOverlayEnabled,
   onExportJSON, onExportSVG,
   onOpenSettings, onOpenAbout,
   nodes, selectedNodes,
@@ -145,13 +144,6 @@ function TopMenuBar({
                   onClick={() => { setFilterState(p => ({ ...p, cycleMode: 'show' })); closeAll(); }}
                 >
                   {filterState.cycleMode === 'show' ? '✔ ' : '  '}Expand All Cycles
-                </div>
-                <div className="top-menubar__menu-sep" />
-                <div
-                  className="top-menubar__menu-item"
-                  onClick={() => { setGitOverlayEnabled(g => !g); closeAll(); }}
-                >
-                  {gitOverlayEnabled ? '☑' : '☐'} Git Status Overlay
                 </div>
               </div>
             )}
@@ -385,16 +377,12 @@ export default function App() {
 
   // --- Export & Selection State ---
   const [selectedNodes, setSelectedNodes] = useState(new Set()); // Multi-select for subgraph export
-  const [gitStatus, setGitStatus] = useState({}); // nodeId -> 'M'|'A'|'D'
   const [showExportMenu, setShowExportMenu] = useState(false);
-  const [isGitRepo, setIsGitRepo] = useState(false);
 
   // --- Consolidated Dropdown State ---
   const [showModeMenu, setShowModeMenu] = useState(false);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
-  const [gitOverlayEnabled, setGitOverlayEnabled] = useState(true);
-  const [gitLegendExpanded, setGitLegendExpanded] = useState(false);
 
   // --- Callers Graph State (Canvas-based) ---
   const [callersGraphData, setCallersGraphData] = useState(null);
@@ -547,15 +535,8 @@ export default function App() {
       }));
     }
 
-    if (isGitRepo && Object.keys(gitStatus).length > 0) {
-      const fileId = selected.type === 'file' ? selected.label : selected.id.split(':')[1];
-      if (gitStatus[fileId]) {
-        context.gitStatus = gitStatus[fileId];
-      }
-    }
-
     return context;
-  }, [selected, repoPath, view, nodes.length, callersGraphData, callPerspective, links, isGitRepo, gitStatus]);
+  }, [selected, repoPath, view, nodes.length, callersGraphData, callPerspective, links]);
 
   const sendChatMessage = async (msg) => {
     if (!msg.trim() || chatLoading) return;
@@ -881,8 +862,6 @@ export default function App() {
     setSelected(null);
     setSelectedNodes(new Set());
     setDetails("");
-    setGitStatus({});
-    setIsGitRepo(false);
     setNodes([]);
     setLinks([]);
     streamBufferRef.current = { nodes: [], links: [] };
@@ -951,7 +930,6 @@ export default function App() {
           es.close();
           setLoading(false);
           setScanProgress({ files: 0, total: 0, phase: '' });
-          fetchGitStatus(repoPath.replace(/\\/g, "/"));
           break;
         }
 
@@ -972,24 +950,6 @@ export default function App() {
       setScanProgress({ files: 0, total: 0, phase: '' });
       alert("Streaming connection lost. Check the backend is running.");
     };
-  };
-
-  /**
-   * Fetches Git working-tree status and maps to graph nodes.
-   */
-  const fetchGitStatus = async (path) => {
-    try {
-      const res = await fetch(`${API}/git-status`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repo_path: path })
-      });
-      const data = await res.json();
-      setIsGitRepo(data.is_git_repo || false);
-      setGitStatus(data.status || {});
-    } catch (e) {
-      console.error("Git status fetch failed:", e);
-    }
   };
 
   /**
@@ -1516,8 +1476,6 @@ export default function App() {
     setSelected(null);
     setSelectedNodes(new Set());
     setDetails('');
-    setGitStatus({});
-    setIsGitRepo(false);
     setView('map');
     const cleanPath = path.replace(/\\/g, '/');
     let endpoint = `${API}/map-repo?path=${encodeURIComponent(cleanPath)}`;
@@ -1535,10 +1493,6 @@ export default function App() {
       setRepoPath(path);
       localStorage.setItem(LAST_WORKSPACE_KEY, path);
       saveRecentWorkspace(path);
-      // Git status
-      if (!isGithubRepositoryUrl(path)) {
-        fetchGitStatus(cleanPath);
-      }
     } catch (e) {
       if (scanId !== scanIdRef.current) return;
       alert('Error: ' + e.message);
@@ -1600,8 +1554,6 @@ export default function App() {
         setCallPerspective={setCallPerspective}
         filterState={filterState}
         setFilterState={setFilterState}
-        gitOverlayEnabled={gitOverlayEnabled}
-        setGitOverlayEnabled={setGitOverlayEnabled}
         onExportJSON={exportJSON}
         onExportSVG={exportSVG}
         onOpenSettings={() => setView('settings')}
@@ -1824,25 +1776,6 @@ export default function App() {
           {/* --- Main Graph View --- */}
           {view === "map" && hasWorkspace && (
             <>
-              {/* Git Status Legend — only shown when git data is present */}
-              {isGitRepo && Object.keys(gitStatus).length > 0 && (
-                <div style={styles.gitLegend}>
-                  <span style={styles.gitLegendTitle}>GIT STATUS</span>
-                  <div style={styles.gitLegendItem}>
-                    <span style={{ ...styles.gitLegendDot, background: '#f0ad4e' }}></span>
-                    Modified
-                  </div>
-                  <div style={styles.gitLegendItem}>
-                    <span style={{ ...styles.gitLegendDot, background: '#5cb85c' }}></span>
-                    Added
-                  </div>
-                  <div style={styles.gitLegendItem}>
-                    <span style={{ ...styles.gitLegendDot, background: '#888888', opacity: 0.45 }}></span>
-                    Deleted
-                  </div>
-                </div>
-              )}
-
               {/* Node Inspector Panel */}
               {view === "map" && selected && (
                 inspectorCollapsed ? (
@@ -2019,28 +1952,20 @@ export default function App() {
                 <ambientLight intensity={0.15} />
                 <pointLight position={[20, 100, 20]} intensity={2.5} color="#a3ff5c" />
                 {filteredNodes.map(n => {
-                  const status = gitOverlayEnabled ? gitStatus[n.id] : null;
                   const isMultiSelected = selectedNodes.has(n.id);
-                  const isDeleted = status === 'D';
                   const nodeColor = getNodeColor(n);
-
-                  // Determine outline color based on git status (only if enabled)
-                  let outlineColor = null;
-                  if (gitOverlayEnabled && status === 'M') outlineColor = '#f0ad4e'; // Amber for modified
-                  else if (gitOverlayEnabled && status === 'A') outlineColor = '#5cb85c'; // Green for added
-                  else if (isMultiSelected) outlineColor = '#00ffff'; // Cyan for multi-selected
 
                   return layoutPositions[n.id] && (
                     <Float key={`${n.id}-${isMultiSelected}`} position={layoutPositions[n.id]} speed={2}>
-                      {/* Outline ring for git status or selection */}
-                      {outlineColor && (
+                      {/* Outline ring for multi-selected nodes */}
+                      {isMultiSelected && (
                         <mesh>
                           <ringGeometry args={[
                             (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.3,
                             (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.5,
                             32
                           ]} />
-                          <meshBasicMaterial color={outlineColor} transparent opacity={0.8} />
+                          <meshBasicMaterial color="#00ffff" transparent opacity={0.8} />
                         </mesh>
                       )}
                       {/* Main node sphere */}
@@ -2050,12 +1975,10 @@ export default function App() {
                           color={nodeColor}
                           emissive={nodeColor}
                           emissiveIntensity={selected?.id === n.id ? 3 : 1.5}
-                          transparent={isDeleted}
-                          opacity={isDeleted ? 0.45 : 1}
                         />
                       </mesh>
                       <Billboard position={[0, 4, 0]}>
-                        <Text fontSize={0.8 * labelScale} color={isDeleted ? "#888888" : "#e8e8ea"} fillOpacity={isDeleted ? 0.45 : 1}>{n.label}</Text>
+                        <Text fontSize={0.8 * labelScale} color="#e8e8ea">{n.label}</Text>
                       </Billboard>
                     </Float>
                   );
@@ -3104,45 +3027,6 @@ const styles = {
     color: 'var(--text-tertiary)',
     borderTop: '1px solid var(--border-subtle)',
     fontStyle: 'italic'
-  },
-
-  // Git Status Legend Styles
-  gitLegend: {
-    position: 'absolute',
-    top: 'var(--space-lg)',
-    left: 'var(--space-lg)',
-    zIndex: 100,
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-md)',
-    padding: 'var(--space-sm) var(--space-md)',
-    background: 'var(--bg-tertiary)',
-    border: '1px solid var(--border-subtle)',
-    fontSize: '10px',
-    color: 'var(--text-secondary)'
-  },
-
-  gitLegendTitle: {
-    fontSize: '9px',
-    color: 'var(--text-tertiary)',
-    letterSpacing: '0.1em',
-    fontWeight: 600,
-    textTransform: 'uppercase'
-  },
-
-  gitLegendItem: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-xs)',
-    fontSize: '10px',
-    color: 'var(--text-secondary)'
-  },
-
-  gitLegendDot: {
-    width: '8px',
-    height: '8px',
-    borderRadius: '50%',
-    display: 'inline-block'
   },
 
   // Consolidated Dropdown Styles
