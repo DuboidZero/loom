@@ -1,20 +1,12 @@
 /**
- * Sidebar Component
- *
- * VSCode-style Explorer sidebar. Renders a collapsible hierarchical tree:
- *   Source Files  → expandable containers (default collapsed)
- *     Symbols     → expandable when something is declared inside them
- *
- * No physical directories are shown — files are the outermost level.
- * Also hosts: Search input + Language/Type Filter popover at the top.
+ * The explorer on the left: every source file, with the symbols declared in it
+ * nested below, plus the search and the filters of the main graph. Files are
+ * the outermost level; folders are not shown.
  */
 import React, { useState, useMemo } from 'react';
 import { groupByParent, visibleChildren } from './graphData';
 import { LANGUAGES, NODE_TYPES, extensionOf, isSymbol } from './nodeTypes';
 
-// ---------------------------------------------------------------------------
-// Tree building: files as outermost level, no directory grouping
-// ---------------------------------------------------------------------------
 const byLabel = (a, b) => a.label.localeCompare(b.label);
 const matches = (node, query) => node.label.toLowerCase().includes(query);
 
@@ -24,9 +16,6 @@ function treeMatchesSearch(node, childrenOf, query) {
     || (childrenOf.get(node.id) || []).some(c => treeMatchesSearch(c, childrenOf, query));
 }
 
-// ---------------------------------------------------------------------------
-// SVG icon components
-// ---------------------------------------------------------------------------
 function ChevronRight({ size = 12 }) {
   return (
     <svg width={size} height={size} viewBox="0 0 12 12" style={{ display: 'block', flexShrink: 0 }}>
@@ -80,12 +69,9 @@ function ExplorerIcon() {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Tree item renderer
-// ---------------------------------------------------------------------------
+/** One row of the tree, with the rows nested in it once it is expanded. */
 function TreeItem({ node, depth, ...shared }) {
   const { childrenOf, hiddenTypes, search, selectedNodeId, onNodeSelect } = shared;
-  // All items start collapsed
   const [expanded, setExpanded] = useState(false);
 
   const isFile = node.type === 'file';
@@ -105,7 +91,7 @@ function TreeItem({ node, depth, ...shared }) {
         style={{ paddingLeft: 8 + depth * 12 }}
         onClick={() => {
           if (isSelected && expanded) {
-            // Second click: collapse and deselect
+            // A second click closes and deselects it
             setExpanded(false);
             onNodeSelect(null);
           } else {
@@ -131,9 +117,7 @@ function TreeItem({ node, depth, ...shared }) {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Main Sidebar
-// ---------------------------------------------------------------------------
+/** A copy of a Set, with the value added or, if it was there, removed. */
 function toggled(set, value) {
   const next = new Set(set);
   if (!next.delete(value)) next.add(value);
@@ -163,7 +147,6 @@ export default function Sidebar({
     + presentTypes.filter(t => hiddenTypes.has(t)).length
     + (showRelationships ? 0 : 1);
 
-  // --- Collapsed state: render slim icon strip ---
   if (collapsed) {
     return (
       <div className="sidebar sidebar--collapsed">
@@ -180,7 +163,6 @@ export default function Sidebar({
 
   return (
     <div className="sidebar" style={width ? { width, minWidth: width, maxWidth: width, position: 'relative' } : { position: 'relative' }}>
-      {/* Header row: EXPLORER title + collapse button */}
       <div className="sidebar-explorer-header">
         <span className="sidebar-explorer-title">EXPLORER</span>
         <button
@@ -188,14 +170,12 @@ export default function Sidebar({
           onClick={onToggleCollapse}
           title="Collapse Explorer"
         >
-          {/* «  chevrons-left */}
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
             <path d="M9 3L5 7l4 4M5 3l-4 4 4 4" />
           </svg>
         </button>
       </div>
 
-      {/* Workspace root label */}
       {workspaceName && (
         <div className="sidebar-workspace-row">
           <ChevronDown size={11} />
@@ -203,7 +183,6 @@ export default function Sidebar({
         </div>
       )}
 
-      {/* Search + Filter row */}
       <div className="sidebar-search-row">
         <div className="sidebar-search-container">
           <svg className="sidebar-search-icon" width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
@@ -232,7 +211,6 @@ export default function Sidebar({
         </button>
       </div>
 
-      {/* Filter popover */}
       {showFilter && (
         <div className="sidebar-filter-panel">
           {presentLangs.length > 0 && (
@@ -268,7 +246,6 @@ export default function Sidebar({
         </div>
       )}
 
-      {/* Tree */}
       <div className="sidebar-tree" id="sidebar-tree">
         {files.length === 0 && (
           <div className="sidebar-empty">No symbols found.</div>

@@ -1,3 +1,6 @@
+//! The desktop shell around the interface: starts the Python backend together
+//! with the window, and stops everything that Loom started when it closes.
+
 use tauri_plugin_shell::ShellExt;
 use tauri_plugin_shell::process::CommandChild;
 use tauri::{Manager, RunEvent};
@@ -6,19 +9,17 @@ use std::net::TcpStream;
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// Set in server/main.py.
+/// The port the backend listens on. It is set in server/main.py.
 const BACKEND_PORT: u16 = 17845;
 
-/// Managed state wrapper for the Python sidecar child process.
+/// The running Python backend.
 struct SidecarState(Mutex<Option<CommandChild>>);
 
-/// Managed state wrapper for the `ollama serve` child process.
-/// Stored separately so the Ollama process can be killed independently
-/// of the Python sidecar on exit — previously this handle was dropped
-/// immediately after `spawn()`, causing an orphaned `ollama` process on
-/// every application close (H-9).
+/// The Ollama server, if Loom started one. One that was running already is not
+/// here, so it keeps running when Loom closes.
 struct OllamaState(Mutex<Option<CommandChild>>);
 
+/// Starts an Ollama server, replacing the one that Loom started before.
 #[tauri::command]
 async fn run_ollama_serve(app: tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<OllamaState>();
@@ -35,7 +36,6 @@ async fn run_ollama_serve(app: tauri::AppHandle) -> Result<(), String> {
         .args(["serve"])
         .spawn()
         .map_err(|e| e.to_string())?;
-    // Kept so it can be stopped when Loom closes
     *state.0.lock().map_err(|e| e.to_string())? = Some(child);
     Ok(())
 }
@@ -81,6 +81,7 @@ fn stop_ollama(child: CommandChild) {
     }
 }
 
+/// Opens the window, and returns once it is closed.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -89,7 +90,6 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())  // saves exports
         .invoke_handler(tauri::generate_handler![run_ollama_serve])
         .setup(|app| {
-            // Register OllamaState early so run_ollama_serve can store its handle.
             app.manage(OllamaState(Mutex::new(None)));
 
             let sidecar_command = app.shell().sidecar("loom-backend").unwrap();
@@ -110,7 +110,6 @@ pub fn run() {
                         }
                     }
                 }
-                // Stop the Ollama that Loom started, if any
                 if let Some(state) = app_handle.try_state::<OllamaState>() {
                     if let Ok(mut lock) = state.0.lock() {
                         if let Some(child) = lock.take() {

@@ -1,39 +1,23 @@
 /**
- * OllamaInstaller Component
+ * Second screen of every start: checks that Ollama and the AI model are there.
  *
- * Handles first-launch Ollama detection and installation.
- *
- * Windows: Uses PowerShell for detection, downloads OllamaSetup.exe silently,
- *          pulls the required model.
- * Linux:   Uses /bin/sh to check for the ollama binary. Auto-install is NOT
- *          supported on Linux — the user is prompted with manual instructions.
- *          If Ollama is already installed, the model pull is done via CLI.
- * macOS:   Same as Linux path (sh-based detection, no auto-install).
- *
- * Features:
- * - Consent modal before installation
- * - Progress UI with live status updates
- * - 10-minute timeout watchdog (Windows)
- * - localStorage persistence for installation state
- * - Error handling with retry capability
- * - Model verification
+ * On Windows it offers to install what is missing. On Linux and macOS, Ollama
+ * has to be installed by hand, but the model can be downloaded from here. There,
+ * and after a failed installation, the screen can be skipped: only the AI
+ * features need Ollama.
  */
 import React, { useState, useEffect, useRef } from 'react';
 import { Command } from '@tauri-apps/plugin-shell';
 
-// ---------------------------------------------------------------------------
-// OS Detection
-// ---------------------------------------------------------------------------
 const IS_WINDOWS = navigator.userAgent.toLowerCase().includes('windows') ||
   (typeof window !== 'undefined' && window.navigator.platform.toLowerCase().startsWith('win'));
 
-// Installation states
 const STATES = {
   CHECKING: 'checking',
-  CONSENT: 'consent',               // Need full install (Ollama + model)
-  CONSENT_MODEL: 'consent_model',   // Ollama installed, just need model
+  CONSENT: 'consent',               // Windows: install Ollama and the model
+  CONSENT_MODEL: 'consent_model',   // Windows: only the model is missing
   INSTALLING: 'installing',
-  MANUAL_REQUIRED: 'manual',        // Linux/macOS: show install instructions
+  MANUAL_REQUIRED: 'manual',        // Linux, macOS: show instructions
   READY: 'ready',
   ERROR: 'error'
 };
@@ -43,6 +27,7 @@ const STATES = {
 export const MODEL_NAME = 'qwen2.5-coder:7b';
 const MODEL_SIZE = '~4.7GB';
 
+// Lines that the Windows install scripts print, and what to show for them
 const PROGRESS_STAGES = {
   DOWNLOADING: { percent: 25, text: 'Downloading Ollama...' },
   INSTALLING:  { percent: 50, text: 'Installing Ollama...' },
@@ -60,9 +45,6 @@ const MODEL_ONLY_STAGES = {
 const STORAGE_KEY = 'loom_ollama_installed';
 const INSTALL_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour, for slow connections
 
-// ---------------------------------------------------------------------------
-// Detection helpers
-// ---------------------------------------------------------------------------
 async function checkOllamaInstalledUnix() {
   try {
     const cmd = Command.create('sh', ['-c', 'which ollama || command -v ollama']);
@@ -93,18 +75,18 @@ async function checkOllamaInstalledWindows() {
   }
 }
 
+/** Whether Ollama is installed. It does not have to be running. */
 export async function checkOllamaInstalled() {
   return IS_WINDOWS ? checkOllamaInstalledWindows() : checkOllamaInstalledUnix();
 }
 
 async function checkModelInstalledUnix() {
   try {
-    // Check via ollama list — works even if serve isn't running
     const cmd = Command.create('sh', ['-c', `ollama list 2>/dev/null | awk '{print $1}' | grep -qxF '${MODEL_NAME}' && echo FOUND || echo NOT_FOUND`]);
     const output = await cmd.execute();
     if (output.stdout.trim() === 'FOUND') return true;
 
-    // Fallback: check manifest on disk (~/.ollama/models/...)
+    // `ollama list` needs a running server. Without one, look for the files.
     const [family, tag = 'latest'] = MODEL_NAME.split(':');
     const manifestCmd = Command.create('sh', [
       '-c',
@@ -139,9 +121,6 @@ async function checkModelInstalled() {
   return IS_WINDOWS ? checkModelInstalledWindows() : checkModelInstalledUnix();
 }
 
-// ---------------------------------------------------------------------------
-// Main component
-// ---------------------------------------------------------------------------
 export default function OllamaInstaller({ onReady }) {
   const [state, setState] = useState(STATES.CHECKING);
   const [progress, setProgress] = useState(0);
@@ -198,16 +177,14 @@ export default function OllamaInstaller({ onReady }) {
     };
   }, []);
 
-  // ---------------------------------------------------------------------------
-  // Linux/macOS: pull model via CLI if ollama is already installed
-  // ---------------------------------------------------------------------------
+  /** Downloads the model on Linux and macOS, where Ollama is installed already. */
   const handlePullModelUnix = async () => {
     setState(STATES.INSTALLING);
     setProgress(30);
     setStatusText('Starting Ollama serve...');
 
     try {
-      // Start ollama serve in background (ignore errors if already running)
+      // Fails if it is running already, which is just as good
       const serveCmd = Command.create('sh', ['-c', 'ollama serve &>/dev/null &']);
       await serveCmd.execute().catch(() => {});
 
@@ -259,9 +236,7 @@ export default function OllamaInstaller({ onReady }) {
     }
   };
 
-  // ---------------------------------------------------------------------------
-  // Windows: full PowerShell install path (unchanged)
-  // ---------------------------------------------------------------------------
+  /** Installs Ollama, unless only the model is missing, and downloads the model. */
   const handleInstallWindows = async () => {
     setState(STATES.INSTALLING);
     setProgress(5);
@@ -380,7 +355,6 @@ try {
   };
 
   const handleSkip = () => {
-    // Allow the user to skip Ollama — graph works fine, only AI analysis is disabled
     localStorage.setItem(STORAGE_KEY, 'true');
     onReady();
   };
@@ -400,9 +374,6 @@ try {
     }
   };
 
-  // ---------------------------------------------------------------------------
-  // Render
-  // ---------------------------------------------------------------------------
   return (
     <div className="installer-overlay">
       <div className="installer-container">

@@ -1,3 +1,4 @@
+/** Not used: the settings that Loom shows are part of App.js. */
 import React, { useState, useEffect } from "react";
 
 import { API } from './api';
@@ -9,7 +10,6 @@ export default function Settings({ isOpen, onClose }) {
     const [message, setMessage] = useState("");
     const [clearingCache, setClearingCache] = useState(false);
 
-    // Load settings from backend on mount
     useEffect(() => {
         if (isOpen) {
             loadSettings();
@@ -83,7 +83,6 @@ export default function Settings({ isOpen, onClose }) {
                 </div>
 
                 <div style={contentStyle}>
-                    {/* Git Path Setting */}
                     <div style={settingGroupStyle}>
                         <label style={labelStyle}>GIT_PATH</label>
                         <p style={descriptionStyle}>
@@ -98,7 +97,6 @@ export default function Settings({ isOpen, onClose }) {
                         />
                     </div>
 
-                    {/* Ollama Host Setting */}
                     <div style={settingGroupStyle}>
                         <label style={labelStyle}>OLLAMA_HOST</label>
                         <p style={descriptionStyle}>
@@ -113,7 +111,6 @@ export default function Settings({ isOpen, onClose }) {
                         />
                     </div>
 
-                    {/* Clear Cache */}
                     <div style={settingGroupStyle}>
                         <label style={labelStyle}>GRAPH_CACHE</label>
                         <p style={descriptionStyle}>
@@ -129,7 +126,6 @@ export default function Settings({ isOpen, onClose }) {
                         </button>
                     </div>
 
-                    {/* Message Display */}
                     {message && (
                         <div style={{
                             ...messageStyle,
@@ -139,7 +135,6 @@ export default function Settings({ isOpen, onClose }) {
                         </div>
                     )}
 
-                    {/* Save Button */}
                     <button onClick={handleSave} disabled={saving} style={saveBtnStyle}>
                         {saving ? "SAVING..." : "SAVE_SETTINGS"}
                     </button>
@@ -149,7 +144,6 @@ export default function Settings({ isOpen, onClose }) {
     );
 }
 
-// Styles
 const overlayStyle = {
     position: "fixed",
     top: 0,

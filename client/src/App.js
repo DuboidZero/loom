@@ -21,6 +21,7 @@ const LAST_WORKSPACE_KEY = 'loom_last_workspace';
 const OLLAMA_OFFLINE = 'Ollama is not running'; // how the backend says so
 const CALL_PANEL_WIDTH = 'min(400px, 50%)';
 
+/** True for a github.com address, with or without `https://` in front. */
 function isGithubRepositoryUrl(value) {
   const raw = (value || '').trim();
   if (!raw) return false;
@@ -34,9 +35,7 @@ function isGithubRepositoryUrl(value) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// TopMenuBar — VSCode-style slim menu bar
-// ---------------------------------------------------------------------------
+/** The menu bar along the top, with the dialog for cloning from GitHub. */
 function TopMenuBar({
   hasWorkspace, workspaceName,
   onOpenFolder, onOpenGithub, onCloseWorkspace,
@@ -61,7 +60,6 @@ function TopMenuBar({
     closeAll();
   };
 
-  // Close menus on outside click
   useEffect(() => {
     const handler = () => closeAll();
     if (openMenu) {
@@ -73,13 +71,11 @@ function TopMenuBar({
   return (
     <>
       <nav className="top-menubar" onClick={e => e.stopPropagation()}>
-        {/* Brand */}
         <div className="top-menubar__brand" onClick={() => setOpenMenu(null)}>
           <img src={logo} alt="" className="top-menubar__logo" />
           <span className="top-menubar__title">LOOM</span>
         </div>
 
-        {/* Workspace menu */}
         <div className="top-menubar__item">
           <button
             className={`top-menubar__btn${openMenu === 'workspace' ? ' top-menubar__btn--open' : ''}`}
@@ -108,7 +104,6 @@ function TopMenuBar({
           )}
         </div>
 
-        {/* View menu — only when workspace loaded */}
         {hasWorkspace && nodes.length > 0 && (
           <div className="top-menubar__item">
             <button
@@ -152,7 +147,6 @@ function TopMenuBar({
           </div>
         )}
 
-        {/* Export menu */}
         {hasWorkspace && nodes.length > 0 && (
           <div className="top-menubar__item">
             <button
@@ -177,14 +171,12 @@ function TopMenuBar({
 
         <div className="top-menubar__spacer" />
 
-        {/* Scanning indicator */}
         {loading && (
           <span style={{ fontSize: 11, color: '#666', paddingRight: 12, fontFamily: 'var(--font-mono)', animation: 'pulse 1.5s infinite' }}>
             Scanning...
           </span>
         )}
 
-        {/* Settings menu — far right, dropdown opens leftward */}
         <div className="top-menubar__item">
           <button
             className={`top-menubar__btn${openMenu === 'settings' ? ' top-menubar__btn--open' : ''}`}
@@ -202,7 +194,6 @@ function TopMenuBar({
         </div>
       </nav>
 
-      {/* GitHub URL modal */}
       {githubModalOpen && (
         <div className="top-menubar__github-modal-overlay" onClick={() => setGithubModalOpen(false)}>
           <div className="top-menubar__github-modal" onClick={e => e.stopPropagation()}>
@@ -231,15 +222,6 @@ function TopMenuBar({
   );
 }
 
-
-/**
- * CameraHandler Component
- * 
- * Manages the 3D camera controls, specifically:
- * - Focusing on selected nodes
- * - Resetting view when selection clears
- * - Constraining zoom levels based on graph size
- */
 /**
  * Text in the 3D scene. It uses a font that ships with Loom: the default one is
  * downloaded, and the whole interface waits for it, forever when offline.
@@ -272,6 +254,7 @@ function framingOffset(halfWidth, halfDepth, aspect) {
   return [distance * 0.66, distance * 0.75];
 }
 
+/** Camera of the call graph. Moves to fit the graph whenever its size changes. */
 function CallGraphCamera({ width, depth }) {
   const controls = useRef();
   const aspect = useThree(state => state.size.width / state.size.height);
@@ -285,14 +268,17 @@ function CallGraphCamera({ width, depth }) {
   return <CameraControls ref={controls} makeDefault minDistance={10} maxDistance={1000} />;
 }
 
+/**
+ * Camera of the main graph. Moves to the selected node, and shows its members
+ * as well if it has any (`reach` is how far out they lie). Without a selection
+ * it goes back to the overview. Raise `focusSignal` to focus the same node again.
+ */
 function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, dockOpen }) {
   const controls = useRef();
   const aspect = useThree(state => state.size.width / state.size.height);
   useEffect(() => {
-    // Defer via rAF: ensures CameraControls ref is populated after Three.js
-    // has committed the scene. Without this, the ref is null on first mount
-    // (e.g. after switching back from callers view) and setLookAt silently
-    // no-ops, leaving the camera at the default far-out position.
+    // The controls do not exist until the scene is drawn once, for example
+    // right after returning from the call graph
     const rafId = requestAnimationFrame(() => {
       if (selected && layout[selected.id]) {
         const [x, y, z] = layout[selected.id];
@@ -303,62 +289,53 @@ function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, doc
         }
         controls.current?.setLookAt(x, y + yOffset, z + zOffset, x, y, z, true);
       } else if (!selected) {
-        // Only zoom out when selection is explicitly cleared, not on signal
         const defaultDistance = sphereRadius * 3.5;
         const defaultHeight   = sphereRadius * 2;
         controls.current?.setLookAt(0, defaultHeight, defaultDistance, 0, 0, 0, true);
       }
     });
     return () => cancelAnimationFrame(rafId);
-  // focusSignal forces re-fire even when `selected` is the same object,
-  // e.g. when "View in Main Graph" is clicked for an already-selected node.
   }, [selected, layout, reach, aspect, sphereRadius, focusSignal, dockOpen]);
   return <CameraControls ref={controls} makeDefault minDistance={10} maxDistance={sphereRadius * 10} />;
 }
 
 /**
- * Main Application Component
- * 
- * Manages the entire application state including:
- * - Repository scanning and graph data
- * - Visualization modes (Main Graph vs Callers Graph)
- * - User interactions (selection, filtering, search)
- * - Backend communication
+ * The whole window: checks that Git and Ollama are there, then shows the
+ * welcome screen or the open repository. Holds the state that the sidebar, the
+ * graphs, the inspectors and the bottom dock share.
+ *
+ * `view` is 'map' (main graph), 'callers' (call graph of one function, in either
+ * direction), 'settings' or 'about'.
  */
 export default function App() {
-  // --- Startup Gates ---
   const [gitReady, setGitReady] = useState(false);
   const [ollamaReady, setOllamaReady] = useState(false);
 
-  const [view, setView] = useState("map"); // 'map' | 'callers' | 'welcome'
+  const [view, setView] = useState("map");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [leftWidth, setLeftWidth]   = useState(260);  // px — left sidebar
-  const [rightWidth, setRightWidth] = useState(360);  // px — right inspector
+  const [leftWidth, setLeftWidth]   = useState(260);
+  const [rightWidth, setRightWidth] = useState(360);
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
-  // Incrementing this forces CameraHandler to re-focus even when `selected`
-  // hasn't changed (same node reference, different context).
   const [cameraFocusSignal, setCameraFocusSignal] = useState(0);
 
-  // --- Bottom Dock State ---
+  // Bottom dock
   const [dockOpen, setDockOpen]       = useState(false);
-  const [dockHeight, setDockHeight]   = useState(320);  // px
+  const [dockHeight, setDockHeight]   = useState(320);
   const [dockTab, setDockTab]         = useState('source'); // 'source' | 'chat'
 
-  // Source editor — DECOUPLED from graph selection.
-  // selectedNode drives the inspector; openDocument drives the editor.
-  // Clicking a node in the graph does NOT change openDocument.
-  // Only explicit actions ("View Source" button, Ctrl+1 with a node selected) do.
+  // What the source tab shows. Selecting another node leaves it alone: only
+  // "View Source" and Ctrl+1 replace it.
   const [openDocument, setOpenDocument] = useState(null); // { node, code, language }
 
-  // AI Chat — history persists across node changes
+  // AI chat. The conversation continues when another node is selected.
   const [chatMessages, setChatMessages] = useState([]);   // [{role, content}]
   const [chatInput, setChatInput]       = useState('');
   const [chatLoading, setChatLoading]   = useState(false);
   // Why the assistant cannot answer: { status, pending }, where `pending` is
   // the question to answer once Ollama runs
   const [ollamaNotice, setOllamaNotice] = useState(null);
-  // Tracks the node that was active when the most recent chat message was sent.
-  // When this differs from `selected`, the context-switched banner appears.
+  // The node that the last question was about. The chat points it out when
+  // another one is selected.
   const [chatContextNode, setChatContextNode] = useState(null);
 
   const [config, setConfig] = useState({
@@ -366,63 +343,57 @@ export default function App() {
     customGitPath: ""
   });
 
-  // --- Main Graph Data ---
+  // The open repository
   const [nodes, setNodes] = useState([]);
   const [links, setLinks] = useState([]);
   const [repoPath, setRepoPath] = useState("");
   const [loading, setLoading] = useState(false);
 
-  // Buffer for incremental streaming: accumulates incoming nodes/links between
-  // 250ms flush ticks so the 3D layout only recalculates ~4 times per second.
+  // Nodes and links that handleScan() received but that are not shown yet
   const streamBufferRef = useRef({ nodes: [], links: [] });
   // Raised whenever the workspace changes, so a slow scan cannot fill the
   // graph after it was closed or replaced
   const scanIdRef = useRef(0);
   const [scanProgress, setScanProgress] = useState({ files: 0, total: 0, phase: '' });
 
-  // Derived workspace display name — memoised so the regex+split doesn't run on every render
   const workspaceName = useMemo(
     () => repoPath ? repoPath.replace(/\\/g, '/').split('/').pop() || repoPath : null,
     [repoPath]
   );
 
-  // --- Interaction State ---
+  // Selection, and the AI analysis of the selected node
   const [selected, setSelected] = useState(null);
-  const abortRef = useRef(null); // Cancels in-flight AI analysis fetch when a new node is clicked
+  const abortRef = useRef(null); // stops the analysis of the previous node
   const [details, setDetails] = useState("");
 
-  // --- Filtering State (Main Graph) ---
+  // Filters of the main graph
   const [hiddenLangs, setHiddenLangs] = useState(new Set());
   const [hiddenTypes, setHiddenTypes] = useState(new Set(HIDDEN_BY_DEFAULT));
   const [showRelationships, setShowRelationships] = useState(true);
   const [showFilterMenu, setShowFilterMenu] = useState(false);
 
-  // --- Export & Selection State ---
-  const [selectedNodes, setSelectedNodes] = useState(new Set()); // Multi-select for subgraph export
+  const [selectedNodes, setSelectedNodes] = useState(new Set()); // shift-clicked, to export only these
   const [showExportMenu, setShowExportMenu] = useState(false);
 
-  // --- Consolidated Dropdown State ---
   const [showModeMenu, setShowModeMenu] = useState(false);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
 
-  // --- Callers Graph State (Canvas-based) ---
+  // Call graph
   const [callersGraphData, setCallersGraphData] = useState(null);
   const [callersSourceFile, setCallersSourceFile] = useState(null);
   const [callersLoading, setCallersLoading] = useState(false);
-  const [callersDepth, setCallersDepth] = useState(2); // Rule 1: Default to 2
+  const [callersDepth, setCallersDepth] = useState(2);
   const [expandedSCCs, setExpandedSCCs] = useState(new Set());
   const [hoveredCycleNode, setHoveredCycleNode] = useState(null);
   const [inspectorNode, setInspectorNode] = useState(null);
   const [callPerspective, setCallPerspective] = useState("reverse"); // 'reverse' | 'forward'
 
-  // --- Filter State (Callers Graph) ---
   const [filterState, setFilterState] = useState({
     ...DEFAULT_FILTER_STATE,
-    maxDepth: 10  // Synced with callersDepth slider
+    maxDepth: 10
   });
 
-  // --- Keybinds Configuration ---
   const [keybinds, setKeybinds] = useState({
     forward: 'f',
     reverse: 'r',
@@ -430,23 +401,20 @@ export default function App() {
     export: 'e'
   });
 
-  // --- Memoized Calculations ---
-
-  // Compute filtered graph for rendering and stats
   const filteredGraph = useMemo(() => {
     if (!callersGraphData) return null;
     const filterConfig = { ...filterState, expandedSCCs };
     return applyFilters(callersGraphData.nodes, callersGraphData.edges, filterConfig);
   }, [callersGraphData, filterState, expandedSCCs]);
 
-  // Flush the stream buffer into React state every 250ms while a scan is running.
-  // This batches SSE events so the 3D layout useMemo doesn't fire hundreds of times.
+  // Shows buffered nodes four times a second, since every change to the graph
+  // means a new layout
   useEffect(() => {
     if (!loading) return;
     const interval = setInterval(() => {
       const { nodes: bn, links: bl } = streamBufferRef.current;
       if (bn.length > 0 || bl.length > 0) {
-        streamBufferRef.current = { nodes: [], links: [] }; // clear first to avoid races
+        streamBufferRef.current = { nodes: [], links: [] };
         setNodes(prev => {
           const existing = new Set(prev.map(n => n.id));
           return [...prev, ...bn.filter(n => !existing.has(n.id))];
@@ -457,19 +425,18 @@ export default function App() {
     return () => clearInterval(interval);
   }, [loading]);
 
-  // --- Bottom Dock Handlers ---
+  /** Resizes the dock while its top edge is dragged. Opens it if needed. */
   const startDockResize = useCallback((e) => {
     e.preventDefault();
     const startY = e.clientY;
     const startHeight = dockHeight;
     const maxH = window.innerHeight * 0.8;
 
-    // Add .no-transition class during drag to prevent jank
+    // Its height is animated otherwise, and lags behind the pointer
     const dockEl = document.querySelector('.bottom-dock');
     if (dockEl) dockEl.classList.add('no-transition');
 
     const onMove = (ev) => {
-      // Moving up (negative deltaY) increases dock height
       const deltaY = startY - ev.clientY;
       const next = Math.max(140, Math.min(maxH, startHeight + deltaY));
       setDockHeight(next);
@@ -482,7 +449,7 @@ export default function App() {
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       if (dockEl) dockEl.classList.remove('no-transition');
-      // Trigger a resize event to ensure Monaco updates its layout
+      // The source editor only adapts to its new size on this event
       window.dispatchEvent(new Event('resize'));
     };
 
@@ -492,6 +459,7 @@ export default function App() {
     document.addEventListener('mouseup', onUp);
   }, [dockHeight, dockOpen]);
 
+  /** Shows the source of a node in the dock. */
   const openSource = useCallback(async (node) => {
     if (!node) return;
     let language = 'javascript';
@@ -527,6 +495,7 @@ export default function App() {
     setDockOpen(true);
   }, [repoPath]);
 
+  /** What the AI is told about the selection. ChatRequest in server/main.py. */
   const buildChatContext = useCallback(() => {
     if (!selected) {
       return {
@@ -560,15 +529,14 @@ export default function App() {
     return context;
   }, [selected, repoPath, view, nodes.length, callersGraphData, callPerspective, links]);
 
+  /** Sends a question to the AI, with the source of the selected node. */
   const sendChatMessage = async (msg) => {
     if (!msg.trim() || chatLoading) return;
 
     const context = buildChatContext();
     setChatContextNode(selected);
 
-    // Lazy-fetch source code at send-time so the AI always sees the actual
-    // implementation. We intentionally skip file nodes (too large / no single
-    // body to extract) and skip if code was somehow already populated.
+    // Whole files are left out: they are too large for the model
     if (selected && selected.type !== 'file' && !context.code) {
       try {
         const isGithub = isGithubRepositoryUrl(repoPath);
@@ -583,7 +551,7 @@ export default function App() {
         const data = await res.json();
         if (data.code) context.code = data.code;
       } catch (e) {
-        // Non-fatal — chat continues without code context
+        // The question still makes sense without the source
         console.warn('sendChatMessage: could not fetch source for', selected.id, e);
       }
     }
@@ -641,6 +609,7 @@ export default function App() {
     }
   };
 
+  /** Why there is no answer from Ollama: 'unreachable', 'stopped' or 'missing'. */
   const whyOllamaIsOffline = async () => {
     // A server on another computer cannot be started or checked from here
     if (!/\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/.test(config.ollamaHost || '//localhost')) return 'unreachable';
@@ -693,15 +662,13 @@ export default function App() {
     else setOllamaNotice({ status: 'ready', pending: null });
   };
 
-  // Consolidated keyboard handler
+  // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e) => {
-      // Don't trigger shortcuts when typing in input fields
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
 
       const key = e.key.toLowerCase();
 
-      // --- Meta/Ctrl Shortcuts ---
       if (e.ctrlKey || e.metaKey) {
         if (key === 'b') {
           e.preventDefault();
@@ -726,7 +693,6 @@ export default function App() {
         }
       }
 
-      // --- Regular Shortcuts ---
       if (key === keybinds.forward) {
         setCallPerspective('forward');
       } else if (key === keybinds.reverse) {
@@ -741,8 +707,7 @@ export default function App() {
         setShowModeMenu(false);
         setShowSettingsMenu(false);
       } else if (key === 'escape') {
-        // Escape priority:
-        // 1. Legacy Menus
+        // Closes one thing at a time, starting with the topmost
         if (showModeMenu || showExportMenu || showSettingsMenu) {
           setShowModeMenu(false);
           setShowExportMenu(false);
@@ -750,13 +715,11 @@ export default function App() {
           return;
         }
         
-        // 2. Bottom Dock
         if (dockOpen) {
           setDockOpen(false);
           return;
         }
 
-        // 3. Callers View
         if (view === 'callers') {
           const targetNode = inspectorNode || selected;
           setView('map');
@@ -780,7 +743,6 @@ export default function App() {
           return;
         }
         
-        // 4. Map View (Inspector -> Selection -> Parent Navigation)
         if (view === 'map') {
           if (!inspectorCollapsed) {
             setInspectorCollapsed(true);
@@ -804,9 +766,7 @@ export default function App() {
     dockOpen, inspectorCollapsed, openSource, dockHeight
   ]);
 
-  /**
-   * Updates global configuration on the backend.
-   */
+  /** Sends the settings to the backend, which keeps them until Loom closes. */
   const updateBackendConfig = async (newConfig) => {
     try {
       await fetch(`${API}/update-config`, {
@@ -817,9 +777,7 @@ export default function App() {
     } catch (e) { console.error("Config sync failed", e); }
   };
 
-  /**
-   * Attempts to start the Ollama service via Tauri invoke.
-   */
+  /** Starts Ollama from the settings. */
   const startOllama = async () => {
     try {
       await invoke("run_ollama_serve");
@@ -827,11 +785,7 @@ export default function App() {
     } catch (e) { alert("Failed to start Ollama: " + e); }
   };
 
-  // ── Resize callbacks ──────────────────────────────────────────────────────
-  // Both follow the same pattern: capture startX + startWidth at mousedown,
-  // then compute delta on mousemove. Avoids stale closure issues because
-  // startWidth is captured once (not read from state on every frame).
-
+  /** Resizes the sidebar while its edge is dragged. */
   const startLeftResize = useCallback((e) => {
     e.preventDefault();
     const startX     = e.clientX;
@@ -852,11 +806,11 @@ export default function App() {
     document.addEventListener('mouseup',   onUp);
   }, [leftWidth]);
 
+  /** Resizes the inspector while its edge is dragged: left makes it wider. */
   const startRightResize = useCallback((e) => {
     e.preventDefault();
     const startX     = e.clientX;
     const startWidth = rightWidth;
-    // Moving cursor LEFT increases the right panel's width
     const onMove = (ev) => {
       const next = Math.max(240, Math.min(640, startWidth + startX - ev.clientX));
       setRightWidth(next);
@@ -874,9 +828,8 @@ export default function App() {
   }, [rightWidth]);
 
   /**
-   * Initiates a repository scan.
-   * - GitHub URLs: existing fetch → JSON (streaming doesn't help clone waits)
-   * - Local paths: SSE streaming via EventSource → nodes appear as parsed
+   * Scans a repository and shows its nodes while they are still being found.
+   * Not used at the moment: every scan goes through triggerScan().
    */
   const handleScan = async () => {
     if (!repoPath) return alert("Enter a path or GitHub URL.");
@@ -892,7 +845,6 @@ export default function App() {
     const isGithub = isGithubRepositoryUrl(repoPath);
 
     if (isGithub) {
-      // GitHub: keep existing blocking fetch (must wait for clone anyway)
       try {
         const endpoint = `${API}/map-github?repo_url=${encodeURIComponent(repoPath.trim())}`;
         const res = await fetch(endpoint);
@@ -906,7 +858,6 @@ export default function App() {
       return;
     }
 
-    // Local path: stream via SSE
     const url = `${API}/map-repo-stream?path=${encodeURIComponent(repoPath.replace(/\\/g, "/"))}`;
     const es = new EventSource(url);
     const seenNodeIds = new Set();
@@ -939,7 +890,7 @@ export default function App() {
           break;
 
         case 'done': {
-          // Final flush — drain whatever is left in the buffer
+          // Show what is left in the buffer
           const { nodes: bn, links: bl } = streamBufferRef.current;
           streamBufferRef.current = { nodes: [], links: [] };
           if (bn.length > 0 || bl.length > 0) {
@@ -974,9 +925,7 @@ export default function App() {
     };
   };
 
-  /**
-   * Browser fallback for file download (when not running in Tauri)
-   */
+  /** Saves a file as a download, when Loom runs in a browser. */
   const downloadFallback = (filename, content, mimeType = 'text/plain') => {
     const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
@@ -989,16 +938,13 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  /**
-   * Exports graph to JSON file - works for main graph or callers graph
-   */
+  /** Saves the visible call graph, or else the main graph or its selected nodes. */
   const exportJSON = async () => {
     try {
       let exportData;
       let filename;
 
       if (view === 'callers' && callersGraphData) {
-        // Export callers graph directly (already in correct format)
         exportData = {
           schema_version: "1.0",
           meta: {
@@ -1019,7 +965,6 @@ export default function App() {
         };
         filename = `${callPerspective}_callgraph_export.json`;
       } else {
-        // Export main graph via backend
         const nodeIds = selectedNodes.size > 0 ? Array.from(selectedNodes) : [];
         const res = await fetch(`${API}/export-graph`, {
           method: "POST",
@@ -1033,7 +978,6 @@ export default function App() {
 
       const content = JSON.stringify(exportData, null, 2);
 
-      // Try Tauri save dialog, fallback to browser download
       try {
         const filePath = await save({
           filters: [{ name: "JSON", extensions: ["json"] }],
@@ -1051,23 +995,19 @@ export default function App() {
     setShowExportMenu(false);
   };
 
-  /**
-   * Exports graph to SVG - works for main graph or callers graph
-   */
+  /** Like exportJSON(), but as a flat drawing. */
   const exportSVG = async () => {
     try {
       let targetNodes, targetLinks, positions;
 
-      // Spacing multipliers for better readability on large graphs
-      const HORIZONTAL_SPACING = 400;  // Ample space between siblings
-      const VERTICAL_SPACING = 250;    // Ample space between depth levels
+      const HORIZONTAL_SPACING = 400;
+      const VERTICAL_SPACING = 250;
 
       if (view === 'callers' && callersGraphData && filteredGraph) {
-        // Use callers graph data with hierarchical layout
+        // One row for each depth, centered
         targetNodes = filteredGraph.nodes;
         targetLinks = filteredGraph.edges.map(e => ({ source: e.caller, target: e.callee, type: 'call' }));
 
-        // Generate hierarchical 2D positions with more spacing
         positions = {};
         const nodesByDepth = {};
         targetNodes.forEach(n => {
@@ -1076,7 +1016,6 @@ export default function App() {
           nodesByDepth[depth].push(n);
         });
 
-        // Center nodes at each depth level
         Object.entries(nodesByDepth).forEach(([depth, nodes]) => {
           const totalWidth = (nodes.length - 1) * HORIZONTAL_SPACING;
           const startX = -totalWidth / 2;
@@ -1085,25 +1024,23 @@ export default function App() {
           });
         });
       } else {
-        // Use main graph with scaled positions
         targetNodes = selectedNodes.size > 0
           ? filteredNodes.filter(n => selectedNodes.has(n.id))
           : filteredNodes;
         targetLinks = filteredLinks.filter(l =>
           targetNodes.some(n => n.id === l.source) && targetNodes.some(n => n.id === l.target)
         );
-        // Scale up main graph positions for better SVG layout
         positions = {};
         Object.entries(layoutPositions).forEach(([id, pos]) => {
           if (pos) {
             // Members lie flat around their parent; files are on a sphere
-            positions[id] = [pos[0] * 5, (selected ? pos[2] : pos[1]) * 5]; // 5x scale for large graphs
+            positions[id] = [pos[0] * 5, (selected ? pos[2] : pos[1]) * 5];
           }
         });
       }
 
-      // Simple force-based separation to prevent overlaps
-      const MIN_DISTANCE = 80; // Minimum distance between node centers
+      // Push overlapping nodes apart, until none are left or it takes too long
+      const MIN_DISTANCE = 80;
       const ITERATIONS = 50;
       const nodeIds = Object.keys(positions);
 
@@ -1122,7 +1059,6 @@ export default function App() {
             const dist = Math.sqrt(dx * dx + dy * dy);
 
             if (dist < MIN_DISTANCE && dist > 0) {
-              // Push nodes apart
               const overlap = (MIN_DISTANCE - dist) / 2;
               const nx = dx / dist;
               const ny = dy / dist;
@@ -1134,10 +1070,9 @@ export default function App() {
             }
           }
         }
-        if (!moved) break; // Converged
+        if (!moved) break;
       }
 
-      // Calculate bounds
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       targetNodes.forEach(n => {
         const pos = positions[n.id];
@@ -1149,8 +1084,8 @@ export default function App() {
         }
       });
 
-      const padding = 200;  // Extra room for labels and edge of viewport
-      const topPadding = 80; // Extra space at top for labels above nodes
+      const padding = 200;
+      const topPadding = 80; // labels are above their node
       const width = Math.max(maxX - minX + padding * 2, 800);
       const height = Math.max(maxY - minY + padding * 2 + topPadding, 600);
       const offsetX = -minX + padding;
@@ -1176,7 +1111,6 @@ export default function App() {
   <rect width="100%" height="100%" fill="#0a0a0b"/>
 `;
 
-      // Draw edges with arrows
       targetLinks.forEach(l => {
         const from = positions[l.source];
         const to = positions[l.target];
@@ -1186,7 +1120,7 @@ export default function App() {
           const x2 = to[0] + offsetX;
           const y2 = to[1] + offsetY;
 
-          // Calculate arrow endpoint (stop before the node radius)
+          // Stop at the edge of the node, so that the arrow stays visible
           const dx = x2 - x1;
           const dy = y2 - y1;
           const len = Math.sqrt(dx * dx + dy * dy);
@@ -1203,7 +1137,6 @@ export default function App() {
         }
       });
 
-      // Draw nodes (larger for visibility)
       targetNodes.forEach(n => {
         const pos = positions[n.id];
         if (!pos) return;
@@ -1212,7 +1145,6 @@ export default function App() {
         const r = n.type === "root" ? 20 : n.type === "file" ? 15 : 12;
         const color = view === 'callers' ? '#a3ff5c' : (getNodeColor ? getNodeColor(n) : '#a3ff5c');
 
-        // Add subtle glow effect
         svgContent += `  <circle cx="${x}" cy="${y}" r="${r + 3}" fill="${color}" opacity="0.2"/>
 `;
         svgContent += `  <circle cx="${x}" cy="${y}" r="${r}" fill="${color}" class="node"/>
@@ -1242,13 +1174,10 @@ export default function App() {
     setShowExportMenu(false);
   };
 
-  /**
-   * Handles node click with shift key for multi-select.
-   */
+  /** Selects a node, or with Shift adds it to the nodes to export. */
   const handleNodeClick = (e, node) => {
     e.stopPropagation();
     if (e.shiftKey) {
-      // Toggle node in multi-selection
       setSelectedNodes(prev => {
         const next = new Set(prev);
         if (next.has(node.id)) {
@@ -1259,36 +1188,28 @@ export default function App() {
         return next;
       });
     } else {
-      // Normal click - inspect and clear multi-selection
       setSelectedNodes(new Set());
       inspectNode(node);
     }
   };
 
   /**
-   * Selects a node and streams AI analysis details token-by-token.
-   * Uses the SSE streaming endpoint so the user sees the response being
-   * written in real time instead of waiting for the full generation.
+   * Selects a node and has the AI explain it, showing the text as it is written.
+   * Files are only selected: they are too large for the model.
    */
   const inspectNode = async (node) => {
-    // Cancel any in-flight stream from a previous selection
     if (abortRef.current) {
       abortRef.current.abort();
     }
     const controller = new AbortController();
     abortRef.current = controller;
 
-    // Set selected immediately so the inspector renders without waiting
-    // for a network fetch. /node-source is only called by openSource() on
-    // explicit user action (Ctrl+1 / View Source). Do NOT pre-fetch here.
     setSelected(node);
 
-    // File nodes don't get AI analysis — too large for context, use AI Chat.
     if (node.type === "file") {
       setDetails("SYSTEM: FILE NODE SELECTED.\n\nPress Ctrl+1 to view source, or Ctrl+2 to ask the AI Assistant about this file.");
       return;
     }
-    // Note: file nodes exit early above.
 
     const isGithub = isGithubRepositoryUrl(repoPath);
     const filePath = isGithub
@@ -1316,23 +1237,22 @@ export default function App() {
           return;
         }
 
-        // Consume the SSE stream — each event has {content}, {error}, or {done}
+        // Every event holds `content`, `error` or `done`
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let accumulated = "";
         let buffer = "";
 
-        setDetails(""); // clear placeholder as first tokens arrive
+        setDetails("");
 
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
-          // Stop processing if this stream was superseded
           if (controller.signal.aborted) break;
 
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
-          buffer = lines.pop(); // keep incomplete last line for next iteration
+          buffer = lines.pop(); // the last line may be incomplete
 
           for (const line of lines) {
             if (!line.startsWith("data: ")) continue;
@@ -1353,27 +1273,25 @@ export default function App() {
           }
         }
       } catch (e) {
-        if (e.name === 'AbortError') return; // Silently drop cancelled requests
+        if (e.name === 'AbortError') return; // another node was selected
         setDetails("SCAN FAILED: " + (e.message || e));
       }
     }
   };
 
   /**
-   * Fetches the reverse OR forward call graph for a specific node.
-   * Updates the `callersGraphData` state for the specialized visualization.
+   * Opens the call graph of a function: what calls it ('reverse') or what it
+   * calls ('forward'), up to `depth` calls away.
    */
   const fetchCallersGraph = async (node, perspective = callPerspective, depth = null) => {
     if (!node) return;
     setCallersLoading(true);
     setCallersSourceFile(node.fileId);
 
-    // If explicit depth provided, use it. Otherwise default to 2 (Rule 1).
     const targetDepth = depth || 2;
     setCallersDepth(targetDepth);
     setInspectorNode(node);
 
-    // Clear previous graph immediately to show loading state
     setCallersGraphData(null);
     setExpandedSCCs(new Set());
 
@@ -1397,7 +1315,7 @@ export default function App() {
         setCallersGraphData(data);
         // The returned node also has its file, depth and source
         setInspectorNode(data.nodes.find(n => n.id === node.id) || node);
-        setView("callers"); // Switch to callers view on success
+        setView("callers");
       }
     } catch (e) {
       alert("Failed to fetch graph: " + e.message);
@@ -1405,10 +1323,9 @@ export default function App() {
     setCallersLoading(false);
   };
 
-  // Reset callers graph when context changes
+  // Close the call graph when a node in another file is selected
   useEffect(() => {
     if (callersGraphData && callersSourceFile) {
-      // Check if we switched files
       const currentFile = selected?.id?.split(':')[1];
       if (currentFile && currentFile !== callersSourceFile) {
         setCallersGraphData(null);
@@ -1418,14 +1335,14 @@ export default function App() {
     }
   }, [selected, callersGraphData, callersSourceFile]);
 
-  // Auto-refresh call graph when the user switches Forward ↔ Reverse while in callers view
+  // Load the other direction when it is switched in an open call graph
   useEffect(() => {
     if (view === 'callers' && inspectorNode) {
       fetchCallersGraph(inspectorNode, callPerspective);
     }
   }, [callPerspective]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Escape key: exit call graph view and return to main map
+  // Escape leaves the call graph. Selecting the node again moves the camera to it.
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.key === 'Escape' && view === 'callers') {
@@ -1442,8 +1359,6 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [view, selected]); // eslint-disable-line react-hooks/exhaustive-deps
-
-
 
   const layout = useMemo(() => createLayout(nodes, hiddenTypes, hiddenLangs), [nodes, hiddenTypes, hiddenLangs]);
   // Without relationships, nodes that are only there because they are called go too
@@ -1475,22 +1390,20 @@ export default function App() {
     return NODE_TYPES[node.type]?.color || "#888888";
   };
 
-  // --- Startup Gates ---
-  // Stable callbacks so installer useEffects don't re-fire on every App render
+  // Stable, or the installers would run their checks on every render
   const handleGitReady = useCallback(() => setGitReady(true), []);
   const handleOllamaReady = useCallback(() => setOllamaReady(true), []);
 
-  // --- Persistence: load last workspace on mount ---
+  // Reopen the last repository
   useEffect(() => {
     const last = localStorage.getItem(LAST_WORKSPACE_KEY);
     if (last) {
       setRepoPath(last);
-      // Trigger auto-scan after a short delay so the app is fully mounted
       setTimeout(() => triggerScan(last), 300);
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // triggerScan: reusable scan logic (used by persistence, WelcomeScreen, etc.)
+  /** Opens a repository, given as a folder or a GitHub address, and remembers it. */
   const triggerScan = useCallback(async (path) => {
     if (!path) return;
     const scanId = ++scanIdRef.current;
@@ -1512,7 +1425,6 @@ export default function App() {
       if (data.error) throw new Error(data.error);
       setNodes(uniqueNodes(data.nodes || []));
       setLinks(data.links || []);
-      // Persist
       setRepoPath(path);
       localStorage.setItem(LAST_WORKSPACE_KEY, path);
       saveRecentWorkspace(path);
@@ -1523,7 +1435,7 @@ export default function App() {
     setLoading(false);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Open-folder handler: launch Tauri dialog
+  /** Lets the user pick a folder, and opens it. */
   const handleOpenFolder = useCallback(async () => {
     try {
       const selected = await openDialog({ directory: true, multiple: false, title: 'Open Repository Folder' });
@@ -1533,7 +1445,7 @@ export default function App() {
     } catch (e) { console.error('Folder dialog failed:', e); }
   }, [triggerScan]);
 
-  // Close workspace
+  /** Closes the repository. The backend forgets its graph and deletes any clone. */
   const handleCloseWorkspace = useCallback(async () => {
     const scanId = ++scanIdRef.current;
     setLoading(true);
@@ -1551,12 +1463,10 @@ export default function App() {
     setLoading(false);
   }, []);
 
-  // 1. Git check (silent install if missing)
   if (!gitReady) {
     return <GitInstaller onReady={handleGitReady} />;
   }
 
-  // 2. Ollama check (requires user consent)
   if (!ollamaReady) {
     return <OllamaInstaller onReady={handleOllamaReady} />;
   }
@@ -1565,7 +1475,6 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      {/* Top VSCode-style menu bar */}
       <TopMenuBar
         hasWorkspace={hasWorkspace}
         workspaceName={workspaceName}
@@ -1586,9 +1495,7 @@ export default function App() {
         loading={loading}
       />
 
-      {/* App body: sidebar + canvas */}
       <div className="app-body">
-        {/* Left sidebar — shown whenever a workspace is loaded */}
         {hasWorkspace && (
           <div style={{ position: 'relative', display: 'flex', flexShrink: 0, height: '100%' }}>
             <Sidebar
@@ -1613,7 +1520,6 @@ export default function App() {
               onToggleCollapse={() => setSidebarCollapsed(c => !c)}
               width={sidebarCollapsed ? undefined : leftWidth}
             />
-            {/* Left resize handle — hidden when sidebar is collapsed */}
             {!sidebarCollapsed && (
               <div
                 className="resize-handle resize-handle--left"
@@ -1624,10 +1530,8 @@ export default function App() {
           </div>
         )}
 
-        {/* Main content area */}
         <div className="app-main-area">
           <div className="app-canvas-area">
-            {/* Loading bar + streaming progress label */}
           {loading && <div className="scan-loading-bar" />}
           {loading && scanProgress.phase && (
             <div style={{
@@ -1643,7 +1547,6 @@ export default function App() {
           )}
 
 
-          {/* Welcome screen — when no workspace loaded and not loading */}
           {!hasWorkspace && (
             <WelcomeScreen
               onOpenFolder={path => path ? triggerScan(path) : handleOpenFolder()}
@@ -1651,7 +1554,7 @@ export default function App() {
             />
           )}
 
-          {/* --- Overlay Modals (Settings, About) --- */}
+          {/* Settings and About */}
           {view === "settings" && (
             <div style={styles.overlay} onClick={() => setView("map")}>
               <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
@@ -1796,13 +1699,12 @@ export default function App() {
             </div>
           )}
 
-          {/* --- Main Graph View --- */}
+          {/* Main graph */}
           {view === "map" && hasWorkspace && (
             <>
-              {/* Node Inspector Panel */}
+              {/* Inspector */}
               {view === "map" && selected && (
                 inspectorCollapsed ? (
-                  /* Slim right strip — click to restore */
                   <div style={{
                     position: 'absolute', right: 0, top: 0, height: '100%',
                     width: '28px',
@@ -1823,7 +1725,6 @@ export default function App() {
                   </div>
                 ) : (
                   <div style={{ ...styles.inspector, width: rightWidth }}>
-                    {/* Right resize handle — drag left edge to resize */}
                     <div
                       className="resize-handle resize-handle--right"
                       onMouseDown={startRightResize}
@@ -1867,13 +1768,9 @@ export default function App() {
                         <div style={styles.inspectorDetails}>
                           <ReactMarkdown
                             components={{
-                              // Paragraphs
                               p: ({node, ...props}) => <p style={{margin: '0 0 var(--space-sm) 0', lineHeight: 1.75}} {...props} />,
-                              // Bold / italic
                               strong: ({node, ...props}) => <strong style={{color: 'var(--text-primary)', fontWeight: 600}} {...props} />,
                               em: ({node, ...props}) => <em style={{color: 'var(--accent-primary)', fontStyle: 'italic'}} {...props} />,
-                              // Inline code — react-markdown v10: `code` is ALWAYS inline here
-                              // Block code is wrapped in `pre` which we handle separately
                               code: ({node, ...props}) => (
                                 <code style={{
                                   background: 'var(--bg-secondary)',
@@ -1886,7 +1783,7 @@ export default function App() {
                                   display: 'inline',
                                 }} {...props} />
                               ),
-                              // Fenced code blocks (``` ... ```)
+                              // Code blocks: a `pre` around a `code`
                               pre: ({node, ...props}) => (
                                 <pre style={{
                                   background: 'var(--bg-secondary)',
@@ -1901,17 +1798,13 @@ export default function App() {
                                   color: 'var(--text-tertiary)',
                                 }} {...props} />
                               ),
-                              // Headings
                               h1: ({node, ...props}) => <div style={{color: 'var(--text-primary)', fontWeight: 700, fontSize: '13px', marginBottom: 'var(--space-sm)', marginTop: 'var(--space-md)', letterSpacing: '0.05em', textTransform: 'uppercase'}} {...props} />,
                               h2: ({node, ...props}) => <div style={{color: 'var(--text-primary)', fontWeight: 600, fontSize: '12px', marginBottom: 'var(--space-xs)', marginTop: 'var(--space-md)'}} {...props} />,
                               h3: ({node, ...props}) => <div style={{color: 'var(--accent-primary)', fontWeight: 600, fontSize: '12px', marginBottom: 'var(--space-xs)', marginTop: 'var(--space-sm)'}} {...props} />,
-                              // Lists
                               ul: ({node, ...props}) => <ul style={{paddingLeft: 'var(--space-lg)', margin: 'var(--space-xs) 0 var(--space-sm) 0'}} {...props} />,
                               ol: ({node, ...props}) => <ol style={{paddingLeft: 'var(--space-lg)', margin: 'var(--space-xs) 0 var(--space-sm) 0'}} {...props} />,
                               li: ({node, ...props}) => <li style={{marginBottom: 'var(--space-xs)', lineHeight: 1.6}} {...props} />,
-                              // Blockquote
                               blockquote: ({node, ...props}) => <blockquote style={{borderLeft: '2px solid var(--accent-primary)', margin: 'var(--space-sm) 0', paddingLeft: 'var(--space-md)', color: 'var(--text-tertiary)', fontStyle: 'italic'}} {...props} />,
-                              // Horizontal rule
                               hr: () => <hr style={{border: 'none', borderTop: '1px solid var(--border-subtle)', margin: 'var(--space-md) 0'}} />,
                             }}
                           >
@@ -1921,7 +1814,6 @@ export default function App() {
                       </div>
 
 
-                      {/* Dock action buttons */}
                       <div style={{ ...styles.inspectorSection, display: 'flex', gap: 'var(--space-sm)', marginTop: 'var(--space-xs)' }}>
                         <button
                           style={{ ...styles.btnPrimary, flex: 1, padding: 'var(--space-sm)', fontSize: '11px' }}
@@ -1929,7 +1821,7 @@ export default function App() {
                         >
                           ◫ View Source
                         </button>
-                        {/* Ask AI only for code nodes — file nodes are too large for context */}
+                        {/* Files are too large for the model */}
                         {isSymbol(selected) && (
                           <button
                             style={{
@@ -1967,8 +1859,6 @@ export default function App() {
                 )
               )}
 
-
-
               <Canvas shadows onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); setShowModeMenu(false); setShowExportMenu(false); setShowSettingsMenu(false); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
                 <Suspense fallback={null}>
                 <CameraHandler selected={selected} layout={layoutPositions} reach={graphView.reach} sphereRadius={sphereRadius} focusSignal={cameraFocusSignal} dockOpen={dockOpen} />
@@ -1981,7 +1871,6 @@ export default function App() {
 
                   return layoutPositions[n.id] && (
                     <Float key={`${n.id}-${isMultiSelected}`} position={layoutPositions[n.id]} speed={2}>
-                      {/* Outline ring for multi-selected nodes */}
                       {isMultiSelected && (
                         <mesh>
                           <ringGeometry args={[
@@ -1992,7 +1881,6 @@ export default function App() {
                           <meshBasicMaterial color="#00ffff" transparent opacity={0.8} />
                         </mesh>
                       )}
-                      {/* Main node sphere */}
                       <mesh onClick={(e) => handleNodeClick(e, n)}>
                         <sphereGeometry args={[n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8]} />
                         <meshStandardMaterial
@@ -2042,7 +1930,6 @@ export default function App() {
                   ← Back
                 </button>
 
-                {/* Perspective badge */}
                 <div style={{
                   display: 'flex', alignItems: 'center', gap: 'var(--space-xs)',
                   padding: 'var(--space-xs) var(--space-md)',
@@ -2086,21 +1973,17 @@ export default function App() {
                 <ambientLight intensity={0.15} />
                 <pointLight position={[20, 100, 20]} intensity={2.5} color="#a3ff5c" />
 
-                {/* Render callers graph nodes */}
+                {/* Nodes */}
                 {(() => {
-                  // Use memoized filtered data
                   if (!filteredGraph) return null;
                   const { nodes: filteredNodes } = filteredGraph;
 
                   const nodePositions = callGraphLayout.positions;
 
-                  // Use filtered nodes for rendering
                   const visibleNodes = filteredNodes;
 
-                  // Toggle SCC expansion
                   const toggleSCC = (sccId, memberCount) => {
                     if (memberCount > 10) {
-                      // Large SCC - confirm first
                       if (!window.confirm(`This cycle has ${memberCount} functions. Show all?`)) return;
                     }
                     setExpandedSCCs(prev => {
@@ -2111,7 +1994,6 @@ export default function App() {
                     });
                   };
 
-                  // Truncate file path for display
                   const truncatePath = (path) => {
                     if (!path) return '';
                     const parts = path.replace(/\\/g, '/').split('/');
@@ -2126,10 +2008,10 @@ export default function App() {
                     const isExpanded = expandedSCCs.has(node.sccId);
                     const otherCount = (node.sccInfo?.memberCount || 1) - 1;
 
-                    // Color: green for center, red for cycle, blue for normal
+                    // Green in the center, red in a cycle, otherwise blue
                     const nodeColor = isCenter ? "#00ff88" : (inCycle ? "#ff6b6b" : "#2492ce");
 
-                    // Complexity Badge Logic
+                    // Whether to say how many called functions are not shown
                     const showComplexityBadge = node.truncatedCalls || (node.totalCallees && node.totalCallees > 10);
                     const hiddenChildCount = node.totalCallees ? Math.max(0, node.totalCallees - (visibleNodes.filter(n => n.depth === node.depth + 1).length)) : 0;
                     const showBadge = showComplexityBadge || (callPerspective === 'forward' && hiddenChildCount > 0 && !isCenter);
@@ -2147,7 +2029,6 @@ export default function App() {
                         <Billboard position={[0, isCenter ? 5.5 : 4, 0]}>
                           <Label fontSize={0.8} color="#e8e8ea">{node.name}</Label>
                         </Billboard>
-                        {/* File origin label */}
                         <Billboard position={[0, isCenter ? 4.2 : 2.7, 0]}>
                           <Label fontSize={0.45} color="#888">{truncatePath(node.fileId)}</Label>
                         </Billboard>
@@ -2187,12 +2068,12 @@ export default function App() {
                           </Billboard>
                         )}
 
-                        {/* Complexity / More Badge */}
+                        {/* Calls more than is shown: click to continue from here */}
                         {!inCycle && showBadge && (
                           <Billboard position={[0, -3.5, 0]}>
                             <mesh onClick={(e) => {
                               e.stopPropagation();
-                              // FIX: Sync main selection to avoid view reset
+                              // A selection in another file would close the call graph
                               const mainNode = nodes.find(n => n.id === node.id);
                               setSelected(mainNode || null);
 
@@ -2211,9 +2092,8 @@ export default function App() {
                   });
                 })()}
 
-                {/* Render directional edges (caller → callee) with arrow indication */}
+                {/* Calls, as lines with an arrow at the called function */}
                 {(() => {
-                  // Use memoized filtered data
                   if (!filteredGraph) return null;
                   const { nodes: shownNodes, edges: filteredEdges } = filteredGraph;
                   const centerId = shownNodes.find(n => n.depth === 0)?.id;
@@ -2225,8 +2105,6 @@ export default function App() {
                     const calleePos = nodePositions[edge.callee];
                     if (!callerPos || !calleePos) return null;
 
-                    // Arrow goes from caller to callee (direction of call)
-                    // Calculate direction vector and arrow position
                     const dx = calleePos[0] - callerPos[0];
                     const dz = calleePos[2] - callerPos[2];
                     const angle = Math.atan2(dx, dz);
@@ -2236,7 +2114,6 @@ export default function App() {
                     const along = 1 - (calleeRadius + 1.2) / Math.hypot(dx, dz);
                     const arrowPos = [callerPos[0] + dx * along, 0, callerPos[2] + dz * along];
 
-                    // Cycle edges are red/orange, normal edges are green
                     const edgeColor = edge.isCycleEdge ? "#ff6b6b" : "#a3ff5c";
 
                     return (
@@ -2248,7 +2125,6 @@ export default function App() {
                           transparent
                           opacity={edge.isCycleEdge ? 1 : 0.8}
                         />
-                        {/* Arrow head pointing toward callee */}
                         <mesh
                           position={arrowPos}
                           rotation={[Math.PI / 2, 0, -angle]}
@@ -2265,7 +2141,7 @@ export default function App() {
                 </Suspense>
               </Canvas>
 
-              {/* Transparency Indicator */}
+              {/* What the filters hide */}
               {filteredGraph && (filteredGraph.hiddenStats.nodes > 0 || filteredGraph.hiddenStats.sccs > 0) && (
                 <div style={{ ...styles.hiddenIndicator, left: `calc(${callGraphWidth} / 2)` }}>
                   ⚠
@@ -2287,7 +2163,7 @@ export default function App() {
                 </div>
               )}
 
-              {/* Node Inspector Panel */}
+              {/* Inspector */}
               {inspectorNode && (
                 <div style={styles.inspectorPanel}>
                   <div style={styles.inspectorPanelHeader}>
@@ -2307,23 +2183,19 @@ export default function App() {
                   <div style={styles.inspectorActions}>
                     <button
                       onClick={() => {
-                        // Navigate to main graph and focus on this node
                         const nodeId = inspectorNode.id;
                         const nodeName = inspectorNode.name;
                         setView("map");
                         setInspectorNode(null);
-                        // Find the sorting node in main graph by ID (with delay for layout)
+                        // Wait until the main graph is back
                         setTimeout(() => {
-                          // Try exact ID match first
                           let mainNode = nodes.find(n => n.id === nodeId);
-                          // Fallback: match by label/name and type
                           if (!mainNode) {
                             mainNode = nodes.find(n => n.label === nodeName && isCallable(n));
                           }
                           if (mainNode) {
                             setSelected(mainNode);
-                            // Always increment signal so CameraHandler re-fires
-                            // even if mainNode === previously selected node
+                            // It may have been selected already
                             setCameraFocusSignal(k => k + 1);
                           } else {
                             console.warn("Node not found in main graph:", nodeId, nodeName);
@@ -2336,11 +2208,10 @@ export default function App() {
                     </button>
                     <button
                       onClick={() => {
-                        // FIX: Sync main selection to avoid view reset due to file context mismatch
+                        // A selection in another file would close the call graph
                         const mainNode = nodes.find(n => n.id === inspectorNode.id);
                         setSelected(mainNode || null);
 
-                        // Go deeper from this node
                         setInspectorNode(null);
                         fetchCallersGraph(inspectorNode, callPerspective);
                       }}
@@ -2359,7 +2230,6 @@ export default function App() {
           )}
         </div>
         
-        {/* Bottom Dock component */}
         <BottomDock 
           dockOpen={dockOpen}
           setDockOpen={setDockOpen}
@@ -2387,9 +2257,6 @@ export default function App() {
     </div>
   );
 }
-
-
-
 
 const styles = {
   container: {
@@ -2897,7 +2764,7 @@ const styles = {
     transition: 'border-color var(--transition-fast)'
   },
 
-  // Inspector Panel (Callers Graph)
+  // Inspector of the call graph
   inspectorPanel: {
     position: 'absolute',
     top: 0,
@@ -3026,7 +2893,6 @@ const styles = {
     zIndex: 100
   },
 
-  // Export Dropdown Styles
   exportDropdown: {
     position: 'absolute',
     top: '100%',
@@ -3056,7 +2922,6 @@ const styles = {
     fontStyle: 'italic'
   },
 
-  // Consolidated Dropdown Styles
   dropdownContainer: {
     display: 'flex',
     alignItems: 'center',

@@ -1,3 +1,5 @@
+// Packs the Python backend into one program with PyInstaller (server/loom.spec),
+// using the first Python that has it installed. Part of `npm run build`.
 const { execSync } = require('child_process');
 const path = require('path');
 
@@ -19,7 +21,7 @@ for (const candidate of candidates) {
         selectedPython = candidate;
         break;
     } catch (error) {
-        // Continue to the next candidate
+        // This one is missing, or has no PyInstaller
     }
 }
 

@@ -25,6 +25,7 @@ def _parser(ext: str):
 
 
 def supports(ext: str) -> bool:
+    """True if files with this extension can be parsed here."""
     return _parser(ext) is not None
 
 
@@ -41,6 +42,10 @@ def _apply(rule, node, *args):
 
 
 def parse_treesitter(source: str, ext: str, graph: FileGraph) -> None:
+    """
+    Adds the symbols in a file to `graph`, with everything they refer to. The
+    rules for the language decide what counts as a symbol or a reference.
+    """
     spec = LANGUAGES[ext]
     data = source.encode("utf-8", "replace")
     tree = _parser(ext).parse(data)

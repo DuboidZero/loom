@@ -1,3 +1,11 @@
+"""
+Loom's local backend: a FastAPI server that only the Loom window can reach.
+
+It scans a repository, parses every source file (see the `parsing` package),
+links calls, finds cycles, and answers questions about the code with a local
+Ollama model. The last scanned repository is kept in module globals, so there
+is one open repository at a time.
+"""
 import os, re, ast, json, shutil, requests, nbformat, stat, time, sys, hashlib, logging, threading
 from collections import defaultdict, deque
 from datetime import datetime, timezone
@@ -12,23 +20,20 @@ import tempfile
 import uvicorn
 from multiprocessing import Pool, cpu_count
 
-# ---------------------------------------------------------------------------
-# Graph Cache — persists parsed graph to disk so large repos load instantly
-# on subsequent launches instead of re-scanning from scratch every time.
-# ---------------------------------------------------------------------------
+# Scanned graphs are kept on disk, so an unchanged repository reopens instantly
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".loom", "graph_cache")
-CACHE_VERSION = 3
+CACHE_VERSION = 3  # raise this whenever nodes or links change shape
 
 def _get_cache_path(repo_path: str) -> str:
-    """Returns the unique cache file path for a given repo."""
+    """The cache file of a repository, named after a hash of its path."""
     os.makedirs(CACHE_DIR, exist_ok=True)
     repo_hash = hashlib.md5(repo_path.encode()).hexdigest()
     return os.path.join(CACHE_DIR, f"{repo_hash}.json")
 
 def _compute_fingerprint(file_paths: list) -> str:
     """
-    Computes a cheap cache fingerprint from file count + max mtime.
-    If any file is added, removed, or modified the fingerprint changes.
+    A cheap summary of a repository's state: number of files and newest
+    modification time. A cached graph is only used while this is unchanged.
     """
     if not file_paths:
         return "empty"
@@ -36,7 +41,7 @@ def _compute_fingerprint(file_paths: list) -> str:
     return f"{len(file_paths)}:{max(mtimes):.6f}"
 
 def _try_load_cache(repo_path: str, fingerprint: str) -> dict | None:
-    """Loads a valid cache from disk. Returns None if missing or stale."""
+    """The cached graph, or None if it is missing, outdated or unreadable."""
     cache_path = _get_cache_path(repo_path)
     if not os.path.exists(cache_path):
         return None
@@ -53,7 +58,10 @@ def _try_load_cache(repo_path: str, fingerprint: str) -> dict | None:
 
 def _save_cache(repo_path: str, fingerprint: str,
                 nodes, links, cg, rcg, sm, smm):
-    """Serialises the full graph state to a JSON cache file."""
+    """
+    Writes a scan to the cache: nodes, links, call graph (`cg`), reverse call
+    graph (`rcg`), and cycles by node (`sm`) and by cycle (`smm`).
+    """
     cache_path = _get_cache_path(repo_path)
     try:
         data = {
@@ -64,8 +72,8 @@ def _save_cache(repo_path: str, fingerprint: str,
             "links": links,
             "call_graph": cg,
             "reverse_call_graph": rcg,
-            # JSON requires string keys; we convert back to int on load
             "scc_map": sm,
+            # JSON only has string keys; loading turns them back into numbers
             "scc_members": {str(k): v for k, v in smm.items()},
         }
         with open(cache_path, "w", encoding="utf-8") as f:
@@ -90,6 +98,7 @@ if not getattr(sys, "frozen", False):
 
 @app.middleware("http")
 async def require_loom_origin(request: Request, call_next):
+    """Refuses every request that does not come from the Loom window."""
     if request.headers.get("origin") not in ALLOWED_ORIGINS:
         return JSONResponse({"error": "Forbidden"}, status_code=403)
     return await call_next(request)
@@ -98,8 +107,6 @@ async def require_loom_origin(request: Request, call_next):
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 logger = logging.getLogger(__name__)
 
-# --- Configuration & Constants ---
-
 OLLAMA_BASE = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").strip("/")
 if not OLLAMA_BASE.startswith("http"):
     OLLAMA_BASE = f"http://{OLLAMA_BASE}"
@@ -107,7 +114,7 @@ if not OLLAMA_BASE.startswith("http"):
 OLLAMA_URL = f"{OLLAMA_BASE}/api/chat"
 MODEL = "qwen2.5-coder:7b"  # also in client/src/OllamaInstaller.js, which installs it
 
-# Directories to ignore during scanning (static baseline)
+# Dependencies, build output and tool folders: never the user's own code
 IGNORE_DIRS = {
     "node_modules", ".git", "git-portable", "__pycache__",
     "venv", ".venv", "env", ".env",
@@ -118,7 +125,6 @@ IGNORE_DIRS = {
     "vendor", ".vs", "Debug", "Release", "x64", "x86", "ARM",
     ".idea", ".vscode", "gen",
     "__pypackages__", ".eggs",
-    # Note: *.egg-info directories are caught by the d.endswith('.egg-info') check in _collect_files
 }
 
 IGNORE_FILES = {
@@ -129,20 +135,17 @@ IGNORE_FILES = {
 
 def _is_venv_dir(dir_path: str) -> bool:
     """
-    Returns True if `dir_path` is a Python virtual environment.
-    Detects by the presence of pyvenv.cfg, which every venv contains
-    regardless of the directory name (handles loom-venv, .env, myenv, etc).
+    True for a Python virtual environment, whatever its name: all of them
+    contain a pyvenv.cfg.
     """
     return os.path.isfile(os.path.join(dir_path, "pyvenv.cfg"))
 
 
 def _load_gitignore_dirs(repo_path: str) -> set:
     """
-    Parses the .gitignore at `repo_path` and returns a set of bare directory
-    names to skip.  Only handles simple bare names and trailing-slash patterns
-    (e.g. `loom-venv/`, `*.egg-info` is skipped as it uses a glob).
-    Full gitignore glob semantics are intentionally not implemented here —
-    IGNORE_DIRS covers the complex cases.
+    Folder names to skip, from the .gitignore in `repo_path`. Only plain names
+    such as `/dist` or `loom-venv/` count. Lines with globs, nested paths or
+    negations are left out, since they need real gitignore matching.
     """
     gitignore_path = os.path.join(repo_path, ".gitignore")
     extra = set()
@@ -152,15 +155,10 @@ def _load_gitignore_dirs(repo_path: str) -> set:
         with open(gitignore_path, "r", encoding="utf-8", errors="ignore") as f:
             for raw_line in f:
                 line = raw_line.strip()
-                # Skip comments, empty lines, negations, and file globs
                 if not line or line.startswith("#") or line.startswith("!"):
                     continue
-                # Strip leading slash (repo-root-relative paths like /dist)
                 line = line.lstrip("/")
-                # Strip trailing slash (gitignore convention for dirs)
                 name = line.rstrip("/")
-                # Only accept plain names with no remaining path separators or
-                # glob characters — those need full gitignore semantics
                 if name and "/" not in name and "*" not in name and "?" not in name:
                     extra.add(name)
     except Exception:
@@ -168,55 +166,49 @@ def _load_gitignore_dirs(repo_path: str) -> set:
     return extra
 
 
-# Shared valid extensions (single source of truth — all lowercase, matched after .lower())
+# Files Loom parses. Compared in lower case, so R's usual `.R` matches too.
 VALID_EXTS = frozenset({
-    # Original languages
     ".py", ".js", ".jsx", ".ts", ".tsx", ".ipynb",
     ".c", ".cpp", ".h", ".hpp",
     ".java", ".cs", ".go", ".rs",
-    # Extended language support
-    ".rb",                  # Ruby
-    ".php",                 # PHP
-    ".swift",               # Swift
-    ".kt", ".kts",          # Kotlin
-    ".dart",                # Dart
-    ".ex", ".exs",          # Elixir
-    ".lua",                 # Lua
-    ".zig",                 # Zig
-    ".scala",               # Scala
-    ".sh", ".bash",         # Bash / Shell
-    ".r",                   # R (files ending in .R are also caught via .lower())
-    ".pl", ".pm",           # Perl
+    ".rb",
+    ".php",
+    ".swift",
+    ".kt", ".kts",
+    ".dart",
+    ".ex", ".exs",
+    ".lua",
+    ".zig",
+    ".scala",
+    ".sh", ".bash",
+    ".r",
+    ".pl", ".pm",
 })
 
 
 def _collect_files(repo_path: str) -> list:
     """
-    Walks `repo_path` and returns a list of (abs_file_path, repo_path) tuples
-    for every source file that should be analysed.
+    Every source file to analyse, as (file path, repository path) pairs.
 
-    Three-layer ignore system (in order):
-      1. IGNORE_DIRS static set
-      2. .gitignore bare directory names from the repo root
-      3. pyvenv.cfg detection — skips any Python venv regardless of its name
+    Skips hidden folders, IGNORE_DIRS, folders named in the .gitignore, and
+    Python virtual environments.
     """
     gitignore_dirs = _load_gitignore_dirs(repo_path)
     combined_ignore = IGNORE_DIRS | gitignore_dirs
 
     file_paths = []
     for root, dirs, files in os.walk(repo_path):
-        # Prune dirs in-place so os.walk doesn't descend into them
+        # Changed in place, which stops os.walk from entering the others
         dirs[:] = [
             d for d in dirs
             if d not in combined_ignore
             and not d.startswith(".")
-            and not d.endswith(".egg-info")   # covers mypackage.egg-info etc.
+            and not d.endswith(".egg-info")
             and not _is_venv_dir(os.path.join(root, d))
         ]
         for file in files:
             if file in IGNORE_FILES:
                 continue
-            # Case-insensitive extension check via O(1) set lookup
             if os.path.splitext(file)[1].lower() in VALID_EXTS:
                 file_paths.append((os.path.join(root, file), repo_path))
     return file_paths
@@ -260,7 +252,7 @@ class ConfigUpdate(BaseModel):
 
 @app.post("/update-config")
 async def update_config(conf: ConfigUpdate) -> dict:
-    """Updates runtime configuration for Ollama host and Git executable path."""
+    """Applies the Ollama host and Git path from the settings, until Loom closes."""
     global OLLAMA_BASE, OLLAMA_URL
     OLLAMA_BASE = conf.ollamaHost.strip("/")
     OLLAMA_URL = f"{OLLAMA_BASE}/api/chat"
@@ -273,8 +265,8 @@ async def update_config(conf: ConfigUpdate) -> dict:
 
 def setup_git_env() -> None:
     """
-    Configures the git executable.  Only attempts bundled-git lookup on Windows
-    (the `git.exe` path is meaningless on Linux/macOS).
+    Points GitPython at the Git that ships with Loom on Windows. Everywhere
+    else, or if that copy is missing, the system's own Git is used.
     """
     if sys.platform == "win32":
         base_path = os.path.dirname(sys.executable)
@@ -288,35 +280,28 @@ def setup_git_env() -> None:
 
 setup_git_env()
 
+# Where GitHub repositories are cloned. Emptied at startup, in case the last
+# session ended before it could clean up.
 TEMP_REPO_DIR = os.path.join(tempfile.gettempdir(), "loom_analysis_cache")
-# Wipe any leftover GitHub clone from a previous session on startup
 try:
     if os.path.isdir(TEMP_REPO_DIR):
         shutil.rmtree(TEMP_REPO_DIR, ignore_errors=True)
 except Exception:
     pass
 
-# --- Global Graph State ---
-call_graph = {}           # Forward edges: caller -> [callees]
-reverse_call_graph = {}   # Reverse edges: callee -> [callers]
-all_nodes = []            # List of all node objects for lookup
-scc_map = {}              # Map of node_id -> scc_id
-scc_members = {}          # Map of scc_id -> [node_ids] (only for SCCs with >1 member)
-current_repo_path = ""    # Currently scanned repository path
-all_links = []            # All links in the graph for export
+# The open repository. Replaced by every scan, emptied by /close-workspace.
+call_graph = {}           # node ID -> IDs it calls
+reverse_call_graph = {}   # node ID -> IDs that call it
+all_nodes = []
+scc_map = {}              # node ID -> cycle ID
+scc_members = {}          # cycle ID -> node IDs, for cycles of two or more
+current_repo_path = ""
+all_links = []            # containment links, and calls with type "call"
+_nodes_by_id: dict = {}   # all_nodes by ID, see _rebuild_nodes_by_id()
 
-# Fast node lookup — rebuilt once per scan via _rebuild_nodes_by_id().
-# Eliminates the O(n) per-click dict comprehension that was previously
-# reconstructed inside build_contextual_prompt, build_reverse_call_flow, etc.
-_nodes_by_id: dict = {}
-
-
-# ---------------------------------------------------------------------------
-# Module-level helpers (shared across endpoints)
-# ---------------------------------------------------------------------------
 
 def _is_ollama_alive() -> bool:
-    """Returns True if the Ollama HTTP server is reachable."""
+    """True if an Ollama server answers at the configured address."""
     try:
         r = requests.get(f"{OLLAMA_BASE}/api/tags", timeout=2)
         return r.status_code == 200
@@ -341,15 +326,15 @@ def _link_calls(nodes: list) -> list:
 
 
 def _rebuild_nodes_by_id() -> None:
-    """Rebuilds the global _nodes_by_id lookup dict after a scan completes."""
+    """Updates the ID lookup. Call this whenever all_nodes is replaced."""
     global _nodes_by_id
     _nodes_by_id = {n['id']: n for n in all_nodes}
 
 
 def _build_adjacency_lists(links: list) -> tuple:
     """
-    Builds forward and reverse call adjacency dicts from a flat link list.
-    Uses sets internally for O(1) uniqueness, returns lists for JSON compatibility.
+    Turns call links into two lookups without duplicates: what each node calls,
+    and what calls it. Holds lists, not sets, so both can be cached as JSON.
     """
     fwd: dict = defaultdict(set)
     rev: dict = defaultdict(set)
@@ -363,10 +348,10 @@ def _build_adjacency_lists(links: list) -> tuple:
         {k: list(v) for k, v in rev.items()},
     )
 
-# Maps a pattern's `type_label` key to the canonical node type stored in the graph.
+# Pattern name in COMPILED_PATTERNS -> node type in the graph
 _TYPE_LABEL_MAP: dict[str, str] = {
     "function":  "function",
-    "arrow":     "function",  # JS/TS arrow / expression functions
+    "arrow":     "function",
     "method":    "function",
     "class":     "class",
     "interface": "interface",
@@ -377,25 +362,17 @@ _TYPE_LABEL_MAP: dict[str, str] = {
 # Languages whose blocks are terminated with `end` instead of `}`.
 _END_BLOCK_LANGS: frozenset = frozenset({"elixir"})
 
+# For the languages that parsing.languages does not cover
 COMPILED_PATTERNS: dict = {
-    # -------------------------------------------------------------------------
-    # Elixir — defp (private) treated same as def
-    # -------------------------------------------------------------------------
     "elixir": {
         "function":  re.compile(r'defp?\s+([a-zA-Z_][a-zA-Z0-9_?!]*)\s*\('),
         "module":    re.compile(r'defmodule\s+([A-Z][a-zA-Z0-9_.]*)\s+do'),
         "interface": re.compile(r'defprotocol\s+([A-Z][a-zA-Z0-9_.]*)\s+do'),
     },
-    # -------------------------------------------------------------------------
-    # Zig
-    # -------------------------------------------------------------------------
     "zig": {
         "function": re.compile(r'(?:pub\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\('),
         "struct":   re.compile(r'const\s+([A-Z][a-zA-Z0-9_]*)\s*=\s*(?:struct|union|enum)\s*\{'),
     },
-    # -------------------------------------------------------------------------
-    # Scala
-    # -------------------------------------------------------------------------
     "scala": {
         "function":  re.compile(r'def\s+([a-zA-Z_][a-zA-Z0-9_$`]*)\s*(?:\[[^\]]*\])?\s*(?:\(|:)'),
         "class":     re.compile(
@@ -404,15 +381,9 @@ COMPILED_PATTERNS: dict = {
         "module":    re.compile(r'object\s+([a-zA-Z_][a-zA-Z0-9_$]*)'),
         "interface": re.compile(r'trait\s+([a-zA-Z_][a-zA-Z0-9_$]*)'),
     },
-    # -------------------------------------------------------------------------
-    # R
-    # -------------------------------------------------------------------------
     "r": {
         "function": re.compile(r'([a-zA-Z_.][a-zA-Z0-9_.]*)\s*(?:<-|=)\s*function\s*\('),
     },
-    # -------------------------------------------------------------------------
-    # Perl
-    # -------------------------------------------------------------------------
     "perl": {
         "function": re.compile(r'sub\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\{|\()'),
         "class":    re.compile(r'package\s+([a-zA-Z_][a-zA-Z0-9_:]*)\s*;'),
@@ -420,6 +391,7 @@ COMPILED_PATTERNS: dict = {
 }
 
 class DetailRequest(BaseModel):
+    """What the side panel sends to have a node explained."""
     node_id: str
     label: str
     node_type: str
@@ -438,39 +410,28 @@ class ForwardCallFlowRequest(BaseModel):
 
 def force_rmtree(path: str) -> None:
     """
-    Removes a directory tree, handling read-only files (common on Windows).
-    Uses `onexc` (Python 3.12+) when available, falls back to `onerror`.
+    Deletes a folder, including read-only files. Git marks its object files
+    read-only, which stops a plain rmtree on Windows.
     """
     def _handle_error(func, path, exc_info):
         os.chmod(path, stat.S_IWRITE)
         func(path)
     if os.path.exists(path):
         try:
-            shutil.rmtree(path, onexc=_handle_error)   # Python 3.12+
+            shutil.rmtree(path, onexc=_handle_error)
         except TypeError:
-            shutil.rmtree(path, onerror=_handle_error)  # Python <3.12
+            shutil.rmtree(path, onerror=_handle_error)  # Python 3.11 and older
 
 def extract_code_block(source, start_index):
     """
-    Extracts a balanced curly-brace code block (function/class body) starting
-    from start_index.
+    The source of a brace-delimited function or class starting at `start_index`.
 
-    The key improvement over a naive first-brace scan: JS/TS functions can have
-    destructured parameters like  `function foo({ a, b }) { ... }`.  A naive
-    scan would treat the `{` inside the parameter list as the body opener and
-    stop at the matching `}`, returning only the signature.
-
-    Strategy:
-      1. If a `(` exists between start_index and the first `{`, walk forward
-         with paren-depth counting to find the matching `)`.  The body `{`
-         must come after that `)`.
-      2. Scan up to 80 chars after `)` (or from start_index when no parens)
-         for the first `{` — this is the body opener.
-      3. Count balanced braces from that opener to find the body end.
+    The parameter list is skipped before looking for the body, because it can
+    contain braces of its own: `function foo({ a, b }) { ... }`. Without a body,
+    only the signature is returned.
     """
     n = len(source)
 
-    # --- Step 1: find the first '(' before the first '{' (params list) -------
     first_open_paren = -1
     first_open_brace = -1
     for j in range(start_index, min(start_index + 300, n)):
@@ -481,7 +442,7 @@ def extract_code_block(source, start_index):
             first_open_brace = j
             break
 
-    # If parens come before the brace, skip the entire param list first
+    # Skip the parameter list
     scan_from = start_index
     if first_open_paren != -1 and (first_open_brace == -1 or first_open_paren < first_open_brace):
         paren_depth = 0
@@ -497,22 +458,20 @@ def extract_code_block(source, start_index):
                     break
         scan_from = close_paren_pos + 1
 
-    # --- Step 2: find the body opening '{' after the param list --------------
+    # Find where the body opens
     body_start = -1
     for j in range(scan_from, min(scan_from + 80, n)):
         c = source[j]
         if c == '{':
             body_start = j
             break
-        # Arrow function or declaration with no body
-        if c == ';':
+        if c == ';':  # a declaration without a body
             break
 
     if body_start == -1:
-        # No body brace found — return the signature only
         return source[start_index:scan_from]
 
-    # --- Step 3: balanced brace extraction from body_start -------------------
+    # Read up to the brace that closes it
     brace_count = 0
     for k in range(body_start, n):
         c = source[k]
@@ -523,14 +482,13 @@ def extract_code_block(source, start_index):
             if brace_count == 0:
                 return source[start_index:k + 1]
 
-    # Fallback: return up to what we found
+    # Never closed: broken or unfinished code
     return source[start_index:body_start]
 
 def extract_end_block(source: str, start_index: int) -> str:
     """
-    Extracts a code block terminated by the `end` keyword (Ruby, Elixir, Lua).
-    Tracks nesting depth by counting block-opening keywords versus `end` lines.
-    Falls back to the first 60 lines if the block is pathologically large.
+    The source of a block that is closed by `end`, starting at `start_index`.
+    Counts lines that open or close a block, and gives up after 200 lines.
     """
     _OPEN_KW = frozenset({
         'def', 'defp', 'class', 'module', 'do', 'if', 'unless',
@@ -573,8 +531,8 @@ _KEYWORD_SKIP = frozenset({
 
 def parse_regex_structure(source: str, lang_key: str, graph: FileGraph) -> None:
     """
-    Parses source code using compiled regex patterns, for languages without a
-    tree-sitter definition. Finds names but not nesting, so repeats are taken
+    Parses languages without a tree-sitter definition, with regular expressions.
+    Finds names but not nesting, so repeats are taken
     to be overlapping patterns matching the same symbol twice.
     """
     extractor = extract_end_block if lang_key in _END_BLOCK_LANGS else extract_code_block
@@ -582,7 +540,7 @@ def parse_regex_structure(source: str, lang_key: str, graph: FileGraph) -> None:
     for type_label, compiled_pattern in COMPILED_PATTERNS.get(lang_key, {}).items():
         node_type = _TYPE_LABEL_MAP.get(type_label, 'function')
         for match in compiled_pattern.finditer(source):
-            # Support patterns with multiple capture groups (pick first non-None)
+            # Some patterns have one group per way to write the declaration
             name = next((g for g in match.groups() if g is not None), None)
             if not name or name in _KEYWORD_SKIP or (node_type, name) in seen:
                 continue
@@ -637,19 +595,17 @@ def parse_file_structure(file_path: str, base_path: str) -> tuple:
     return [file_node, *nodes], links
 
 def process_file_wrapper(args):
+    """parse_file_structure() for Pool, which passes a single argument."""
     file_path, base_path = args
     return parse_file_structure(file_path, base_path)
 
 @app.get("/map-repo")
 async def map_repo(path: str):
     """
-    Analyzes a local repository path to build a code graph.
-    
-    Process:
-    1. Scans file structure recursively (respecting ignore lists).
-    2. Parses each file to extract definitions (functions, classes).
-    3. Resolves cross-file references to build call edges.
-    4. Detects Strongly Connected Components (SCCs) to handle cycles.
+    Scans a local repository and returns its nodes and links.
+
+    Files are parsed in parallel, then calls are linked and cycles found. The
+    result is cached, and an unchanged repository is served from that cache.
     """
     global call_graph, reverse_call_graph, all_nodes, current_repo_path, all_links, scc_map, scc_members
     safe_path = _resolve_repo_path(path)
@@ -664,14 +620,10 @@ async def map_repo(path: str):
     local_all_nodes.append({"id": "repo-root", "label": "ROOT", "type": "root"})
     file_paths = _collect_files(clean_path)
     
-    # -----------------------------------------------------------------------
-    # Cache check — skip full scan if nothing has changed on disk
-    # -----------------------------------------------------------------------
     fingerprint = _compute_fingerprint(file_paths)
     cached = _try_load_cache(clean_path, fingerprint)
     if cached:
         print(f"Loom: Cache HIT for {clean_path} ({len(file_paths)} files)")
-        # Reset globals before restoring from cache to avoid stale state
         call_graph = {}
         reverse_call_graph = {}
         scc_map.clear()
@@ -681,7 +633,6 @@ async def map_repo(path: str):
         call_graph.update(cached["call_graph"])
         reverse_call_graph.update(cached["reverse_call_graph"])
         scc_map.update(cached["scc_map"])
-        # JSON stores keys as strings; convert back to int
         for k, v in cached["scc_members"].items():
             scc_members[int(k)] = v
         _rebuild_nodes_by_id()
@@ -702,26 +653,19 @@ async def map_repo(path: str):
 
     all_links.extend(_link_calls(local_all_nodes))
 
-    # Build forward and reverse adjacency lists (O(n), deduped via sets)
     call_graph, reverse_call_graph = _build_adjacency_lists(all_links)
 
     all_nodes = local_all_nodes
     scc_map, scc_members = detect_sccs(call_graph)
     _rebuild_nodes_by_id()
 
-    # -----------------------------------------------------------------------
-    # Save to disk cache for next launch
-    # -----------------------------------------------------------------------
     _save_cache(clean_path, fingerprint,
                 local_all_nodes, all_links,
                 call_graph, reverse_call_graph,
                 scc_map, scc_members)
 
-    # Cap call edges sent to the renderer.  Linking finds every call
-    # reference in the codebase, which can reach hundreds of thousands of
-    # edges on large repositories.  Sending all of them at once overwhelms
-    # the WebGL force-simulation and crashes the browser tab.
-    # The full call graph is available server-side for AI and call-flow queries.
+    # Large repositories have hundreds of thousands of calls, more than the
+    # window can hold. Call graphs and the AI use the full set kept here.
     MAX_FRONTEND_LINKS = 50_000
     struct_links = [l for l in all_links if l.get("type") != "call"]
     call_links   = [l for l in all_links if l.get("type") == "call"]
@@ -733,20 +677,19 @@ async def map_repo(path: str):
 
 def detect_sccs(cg: dict) -> tuple:
     """
-    Detects strongly connected components (cycles) using Tarjan's algorithm.
-    Returns (scc_map, scc_members) instead of mutating globals directly,
-    making it testable and safe to call from multiple contexts.
+    Finds groups of functions that call each other in a circle (strongly
+    connected components), with Tarjan's algorithm. Returns (scc_map,
+    scc_members), as described at the globals of the same names.
 
-    Uses an ITERATIVE DFS implementation (not recursive) to avoid Python's
-    default recursion limit (~1000 frames) which causes crashes on large repos
-    with deep call chains (e.g. OpenClaw-scale C++ codebases).
+    Written without recursion: long call chains in large repositories would
+    exceed Python's recursion limit.
     """
     new_scc_map: dict = {}
     new_scc_members: dict = {}
 
     index_counter = [0]
     scc_id_counter = [0]
-    stack = []          # Tarjan's SCC stack
+    stack = []
     on_stack = set()
     index = {}
     lowlink = {}
@@ -755,15 +698,13 @@ def detect_sccs(cg: dict) -> tuple:
         if start in index:
             continue
 
-        # Seed the start node
         index[start] = lowlink[start] = index_counter[0]
         index_counter[0] += 1
         stack.append(start)
         on_stack.add(start)
 
-        # dfs_stack holds (node, neighbor_iterator) pairs.
-        # Using iter() + next() lets us resume exactly where we left off
-        # after processing each neighbour — mimicking the recursive call stack.
+        # Stands in for the call stack. Each entry keeps its own iterator, so a
+        # node resumes at its next neighbour once a deeper one is finished.
         dfs_stack = [(start, iter(cg.get(start, [])))]
 
         while dfs_stack:
@@ -771,23 +712,21 @@ def detect_sccs(cg: dict) -> tuple:
             try:
                 neighbor = next(it)
                 if neighbor not in index:
-                    # Tree edge — recurse into neighbor
                     index[neighbor] = lowlink[neighbor] = index_counter[0]
                     index_counter[0] += 1
                     stack.append(neighbor)
                     on_stack.add(neighbor)
                     dfs_stack.append((neighbor, iter(cg.get(neighbor, []))))
                 elif neighbor in on_stack:
-                    # Back edge — update lowlink in place
                     lowlink[node] = min(lowlink[node], index[neighbor])
             except StopIteration:
-                # All neighbours of `node` processed — pop and propagate lowlink
+                # `node` is finished
                 dfs_stack.pop()
                 if dfs_stack:
                     parent = dfs_stack[-1][0]
                     lowlink[parent] = min(lowlink[parent], lowlink[node])
 
-                # Check if `node` is the root of an SCC
+                # Nothing above `node` is reachable from it: a component ends here
                 if lowlink[node] == index[node]:
                     scc_nodes = []
                     while True:
@@ -807,14 +746,11 @@ def detect_sccs(cg: dict) -> tuple:
 @app.get("/map-repo-stream")
 def map_repo_stream(path: str):
     """
-    Streaming version of /map-repo using Server-Sent Events (SSE).
+    Like /map-repo, but sends nodes and links as they are found, as server-sent
+    events: `meta` with the file count, `nodes`, `status`, `links`, then `done`,
+    or `error`. The window does not use this yet.
 
-    Emits nodes to the frontend as each file is parsed (Phase 1),
-    then call-link edges in batches after all symbols are known (Phase 2),
-    then saves the cache and signals done (Phase 3).
-
-    This is a sync `def` so FastAPI runs it in a thread-pool automatically,
-    keeping the event loop free for other requests during the scan.
+    Not `async`, so FastAPI runs it in a thread and other requests get through.
     """
     def generate():
         global call_graph, reverse_call_graph
@@ -825,7 +761,6 @@ def map_repo_stream(path: str):
             yield f"data: {json.dumps({'type': 'error', 'message': _PATH_NOT_ALLOWED})}\n\n"
             return
 
-        # Reset all global graph state
         call_graph = {}
         reverse_call_graph = {}
         scc_map = {}
@@ -835,22 +770,17 @@ def map_repo_stream(path: str):
         clean_path = safe_path.replace("\\", "/")
         current_repo_path = clean_path
 
-        # Emit root node immediately so frontend isn't blank
         root_node = {"id": "repo-root", "label": "ROOT", "type": "root"}
         local_all_nodes.append(root_node)
         yield f"data: {json.dumps({'type': 'nodes', 'nodes': [root_node], 'links': []})}\n\n"
 
-        # Collect all relevant source files
         file_paths = _collect_files(clean_path)
 
-        # Tell the frontend how many files to expect (used for progress bar)
         yield f"data: {json.dumps({'type': 'meta', 'totalFiles': len(file_paths)})}\n\n"
 
-        # --- Cache check ---
         fingerprint = _compute_fingerprint(file_paths)
         cached = _try_load_cache(clean_path, fingerprint)
         if cached:
-            # Reset globals before restoring from cache to avoid stale state
             call_graph = {}
             reverse_call_graph = {}
             scc_map.clear()
@@ -883,8 +813,7 @@ def map_repo_stream(path: str):
             yield f"data: {json.dumps({'type': 'done', 'fromCache': True, 'nodeCount': len(all_nodes_c)})}\n\n"
             return
 
-        # --- Phase 1: Parse files, stream nodes as each file finishes ---
-        BATCH = 12  # files per SSE event
+        BATCH = 12  # nodes per event, at least
         batch_nodes = []
         batch_links = []
         files_done = 0
@@ -895,7 +824,7 @@ def map_repo_stream(path: str):
                 for n, l in pool.imap_unordered(process_file_wrapper, file_paths, chunksize=4):
                     local_all_nodes.extend(n)
                     all_links.extend(l)
-                    if n:  # link file to repo root
+                    if n:
                         all_links.append({"source": "repo-root", "target": n[0]["id"]})
                     batch_nodes.extend({k: v for k, v in x.items() if k != "refs"} for x in n)
                     batch_links.extend(l)
@@ -908,13 +837,11 @@ def map_repo_stream(path: str):
                         batch_nodes = []
                         batch_links = []
 
-        if batch_nodes or batch_links:  # flush remainder
+        if batch_nodes or batch_links:
             yield f"data: {json.dumps({'type': 'nodes', 'nodes': batch_nodes, 'links': batch_links, 'progress': files_done})}\n\n"
 
-        # Signal that Phase 2 (edge resolution) is starting
         yield f"data: {json.dumps({'type': 'status', 'message': 'Resolving call edges...'})}\n\n"
 
-        # --- Phase 2: resolve calls, stream links in chunks ---
         call_links = _link_calls(local_all_nodes)
         all_links.extend(call_links)
 
@@ -926,12 +853,10 @@ def map_repo_stream(path: str):
         for i in range(0, len(call_links), CHUNK):
             yield f"data: {json.dumps({'type': 'links', 'links': call_links[i:i + CHUNK]})}\n\n"
 
-        # Build adjacency lists (O(n), deduped via sets internaly)
         call_graph, reverse_call_graph = _build_adjacency_lists(all_links)
 
         all_nodes = local_all_nodes
 
-        # Phase 3: SCC detection + cache save + node lookup rebuild
         scc_map, scc_members = detect_sccs(call_graph)
         _rebuild_nodes_by_id()
         _save_cache(clean_path, fingerprint,
@@ -949,26 +874,23 @@ def map_repo_stream(path: str):
 
 def build_reverse_call_flow(function_id: str, max_depth: int, max_nodes: int):
     """
-    Constructs a reverse call graph (Who calls this?) starting from a target function.
-    
-    Key Features:
-    - SCC-Aware: Ensures atomic rendering of cycles (all members or none).
-    - Cycle-Safe: Records edges within cycles without infinite loops.
-    - Depth-Limited but SCC-preserving (if one member is in depth, all are included).
+    Who calls this function, and who calls them, up to `max_depth` steps away.
+
+    Once one function of a cycle is reached, the whole cycle is included, even
+    beyond `max_depth`: part of a cycle would look like ordinary calls. Returns
+    nodes, edges and metadata, or an error if the function is unknown.
     """
-    # Use module-level lookup (built once per scan, not per click)
     nodes_by_id = _nodes_by_id
     if function_id not in nodes_by_id:
         return {"error": "Function not found in call graph"}
 
-    # Extract source file path for metadata
     function_parts = function_id.split(':')
     source_file_path = function_parts[1] if len(function_parts) >= 2 else ''
 
-    visited = set()           # For traversal control only
+    visited = set()
     result_nodes = []
     result_edges = []
-    seen_edges = set()        # For edge deduplication
+    seen_edges = set()
     queue = deque([(function_id, 0)])
     visited.add(function_id)
 
@@ -980,10 +902,8 @@ def build_reverse_call_flow(function_id: str, max_depth: int, max_nodes: int):
             node_parts = current_id.split(':')
             node_file_path = node_parts[1] if len(node_parts) >= 2 else ''
             
-            # Check if node is part of a cycle (SCC with >1 member)
             is_in_cycle = current_id in scc_map and scc_map[current_id] in scc_members
             
-            # Build sccInfo for cycle nodes
             scc_info = None
             if is_in_cycle:
                 scc_id = scc_map[current_id]
@@ -1008,7 +928,6 @@ def build_reverse_call_flow(function_id: str, max_depth: int, max_nodes: int):
                 "sccInfo": scc_info
             })
         
-        # Record all caller edges, including cycle edges
         callers = reverse_call_graph.get(current_id, [])
         
         for caller_id in callers:
@@ -1017,7 +936,6 @@ def build_reverse_call_flow(function_id: str, max_depth: int, max_nodes: int):
             if edge_key not in seen_edges:
                 seen_edges.add(edge_key)
                 
-                # Check if this is a cycle edge (both nodes in same SCC)
                 is_cycle_edge = (caller_id in scc_map and 
                                current_id in scc_map and 
                                scc_map[caller_id] == scc_map[current_id] and
@@ -1029,7 +947,6 @@ def build_reverse_call_flow(function_id: str, max_depth: int, max_nodes: int):
                     "isCycleEdge": is_cycle_edge
                 })
             
-            # SCC-aware: if caller is in a cycle, include all SCC members atomically
             if caller_id not in visited:
                 caller_in_scc = caller_id in scc_map and scc_map[caller_id] in scc_members
 
@@ -1041,7 +958,6 @@ def build_reverse_call_flow(function_id: str, max_depth: int, max_nodes: int):
                             visited.add(member_id)
                             queue.append((member_id, depth + 1))
                 elif depth < max_depth:
-                    # Normal traversal with depth limit
                     visited.add(caller_id)
                     queue.append((caller_id, depth + 1))
     
@@ -1061,13 +977,11 @@ def build_reverse_call_flow(function_id: str, max_depth: int, max_nodes: int):
 
 def build_forward_call_flow(function_id: str, max_depth: int, max_nodes: int):
     """
-    Constructs a forward call graph (What does this call?) starting from a target function.
-    
-    Key Features:
-    - SCC-Aware: Ensures atomic rendering of cycles.
-    - Complexity Boundaries: 
-        - Stops if fan-out > 10
-        - Stops if entering large SCC (>5 members)
+    What this function calls, and what those call, up to `max_depth` steps away.
+
+    Cycles are included whole, as in build_reverse_call_flow(). To stay
+    readable, the graph stops at functions that call more than 10 others
+    (marked `truncatedCalls`) and does not leave cycles of more than 5.
     """
     nodes_by_id = _nodes_by_id
     if function_id not in nodes_by_id:
@@ -1103,12 +1017,10 @@ def build_forward_call_flow(function_id: str, max_depth: int, max_nodes: int):
                     "isRepresentative": members[0] == current_id
                 }
             
-            # Count TOTAL callees for this node to check fan-out
             all_callees = call_graph.get(current_id, [])
             total_callees = len(all_callees)
             truncated_calls = False
             
-            # High fan-out boundary: mark as truncated and skip expansion for non-root nodes.
             if depth > 0 and total_callees > 10:
                 truncated_calls = True
             
@@ -1119,7 +1031,7 @@ def build_forward_call_flow(function_id: str, max_depth: int, max_nodes: int):
                 "fileId": node_file_path,
                 "code": node.get('code', ''),
                 "depth": depth,
-                "isEntryPoint": False, # Concept doesn't apply same way forward
+                "isEntryPoint": False,  # only meaningful when looking at callers
                 "inCycle": is_in_cycle,
                 "sccId": scc_map.get(current_id),
                 "sccInfo": scc_info,
@@ -1127,21 +1039,17 @@ def build_forward_call_flow(function_id: str, max_depth: int, max_nodes: int):
                 "truncatedCalls": truncated_calls
             })
             
-            # If truncated, STOP here for this branch
             if truncated_calls:
                 continue
 
-        # Traverse outgoing call edges
         callees = call_graph.get(current_id, [])
         
-        # Large SCC boundary: do not traverse out, only record internal edges.
         stop_transversal = False
         if is_in_cycle and scc_info and scc_info['memberCount'] > 5:
 
             stop_transversal = True
 
         for callee_id in callees:
-            # Record edge
             edge_key = (current_id, callee_id)
             if edge_key not in seen_edges:
                 seen_edges.add(edge_key)
@@ -1161,7 +1069,6 @@ def build_forward_call_flow(function_id: str, max_depth: int, max_nodes: int):
             if callee_id not in visited:
                 callee_in_scc = callee_id in scc_map and scc_map[callee_id] in scc_members
                 
-                # Skip external edges when at large SCC boundary
                 is_internal_scc_edge = callee_in_scc and is_in_cycle and scc_map[callee_id] == scc_map[current_id]
                 
                 if stop_transversal and not is_internal_scc_edge:
@@ -1196,13 +1103,8 @@ def build_forward_call_flow(function_id: str, max_depth: int, max_nodes: int):
 @app.get("/map-github")
 async def map_github(repo_url: str):
     """
-    Clones a remote GitHub repository to a temporary directory and maps it.
-    
-    Args:
-        repo_url (str): The HTTPS URL of the GitHub repository.
-        
-    Returns:
-        dict: The full graph structure (nodes, links) as per /map-repo.
+    Clones a GitHub repository, latest commit only, and scans it like any
+    local folder. The clone lasts until the workspace is closed.
     """
     if "https://" in repo_url:
         repo_url = "https://" + repo_url.split("https://")[-1].strip()
@@ -1219,9 +1121,7 @@ async def map_github(repo_url: str):
 @app.post("/reverse-call-flow")
 async def reverse_call_flow(req: ReverseCallFlowRequest):
     """
-    Endpoint for fetching the upstream call hierarchy for a specific function.
-    Returns:
-        dict: Subgraph of callers, edges, and metadata including cycle info.
+    The call graph towards a function. See build_reverse_call_flow().
     """
     try:
         result = build_reverse_call_flow(
@@ -1237,12 +1137,9 @@ async def reverse_call_flow(req: ReverseCallFlowRequest):
 @app.post("/forward-call-flow")
 async def forward_call_flow(req: ForwardCallFlowRequest):
     """
-    Endpoint for fetching downstream call hierarchy (Forward Graph).
+    The call graph from a function. See build_forward_call_flow().
     """
     try:
-        # Enforce Rule 1: Always start shallow if not specified otherwise, 
-        # but here we allow client to request what they want, 
-        # assuming client defaults to 2.
         result = build_forward_call_flow(
             function_id=req.function_id,
             max_depth=req.maxDepth,
@@ -1256,11 +1153,9 @@ async def forward_call_flow(req: ForwardCallFlowRequest):
 
 def find_documentation_files(file_path: str, repo_root: str) -> str:
     """
-    Searches for documentation files in the file's directory hierarchy,
-    walking up from the source file's directory to the repo root.
-    Looks for: README.md, ARCHITECTURE.md, CONTRIBUTING.md, NOTES.md,
-    documentation.md, and common README variants.
-    Caps total content at 4000 chars to avoid drowning the LLM prompt.
+    README and similar files from the source file's folder up to the root of the
+    repository, nearest first. Cut off at 4000 characters, so the documentation
+    does not crowd the code out of the prompt.
     """
     _DOC_NAMES = (
         "README.md", "readme.md", "README.rst", "readme.rst", "README",
@@ -1295,7 +1190,7 @@ def find_documentation_files(file_path: str, repo_root: str) -> str:
                     pass
 
         parent = os.path.dirname(current_dir)
-        if parent == current_dir:  # filesystem root
+        if parent == current_dir:  # the top of the file system
             break
         current_dir = parent
 
@@ -1304,20 +1199,11 @@ def find_documentation_files(file_path: str, repo_root: str) -> str:
 
 def extract_docstring_context(code_block: str, node_name: str, node_type: str, file_ext: str) -> str:
     """
-    Extracts docstrings and leading comments from a code block.
-    
-    Args:
-        code_block: The source code of the function/class.
-        node_name: Name of the function/class.
-        node_type: Type of node ('function' or 'class').
-        file_ext: File extension to determine comment style.
-        
-    Returns:
-        str: Extracted documentation (docstrings + comments), or empty string.
+    The documentation inside a piece of code: docstrings and comments, by the
+    conventions of its language. Empty if there is none.
     """
     extracted = []
     
-    # For Python: extract docstrings
     if file_ext in [".py", ".ipynb"]:
         try:
             tree = ast.parse(code_block)
@@ -1330,7 +1216,6 @@ def extract_docstring_context(code_block: str, node_name: str, node_type: str, f
         except:
             pass
         
-        # Also look for # comments at start of function
         lines = code_block.split('\n')
         leading_comments = []
         in_def = False
@@ -1346,19 +1231,15 @@ def extract_docstring_context(code_block: str, node_name: str, node_type: str, f
         if leading_comments:
             extracted.append(f"Comments:\n" + "\n".join(leading_comments))
     
-    # For JS/TS: extract JSDoc and leading comments
     elif file_ext in [".js", ".jsx", ".ts", ".tsx"]:
-        # JSDoc pattern: /** ... */
         jsdoc_match = re.search(r'/\*\*[\s\S]*?\*/', code_block)
         if jsdoc_match:
             jsdoc = jsdoc_match.group(0)
-            # Clean up JSDoc markers
             jsdoc_clean = re.sub(r'^\s*\*\s?', '', jsdoc, flags=re.MULTILINE)
             jsdoc_clean = jsdoc_clean.replace('/**', '').replace('*/', '').strip()
             if jsdoc_clean:
                 extracted.append(f"JSDoc:\n{jsdoc_clean}")
         
-        # Single line comments: // ...
         comment_lines = []
         for line in code_block.split('\n'):
             stripped = line.strip()
@@ -1369,9 +1250,7 @@ def extract_docstring_context(code_block: str, node_name: str, node_type: str, f
         if comment_lines:
             extracted.append(f"Comments:\n" + "\n".join(comment_lines))
     
-    # For C/C++/Java/C#/Go/Rust: block comments and line comments
     elif file_ext in [".c", ".cpp", ".h", ".hpp", ".java", ".cs", ".go", ".rs"]:
-        # Block comments: /* ... */ or /** ... */
         block_match = re.search(r'/\*[\s\S]*?\*/', code_block)
         if block_match:
             block = block_match.group(0).replace('/*', '').replace('*/', '')
@@ -1379,7 +1258,6 @@ def extract_docstring_context(code_block: str, node_name: str, node_type: str, f
             if block:
                 extracted.append(f"Block Comment:\n{block}")
         
-        # Rust doc comments: ///
         if file_ext == ".rs":
             rust_docs = []
             for line in code_block.split('\n'):
@@ -1396,28 +1274,16 @@ def extract_docstring_context(code_block: str, node_name: str, node_type: str, f
 
 def build_contextual_prompt(node_id, node_label, node_type, node_code):
     """
-    Builds focused context using the call graph instead of dumping the full file.
-    
-    Traverses reverse_call_graph (who calls this?) and call_graph (what does this call?)
-    to gather only the relevant code snippets for LLM analysis.
-    
-    Args:
-        node_id: Unique ID of the target node (e.g. 'function:path:name').
-        node_label: Display label of the target node.
-        node_type: Type of node ('function', 'class', etc.).
-        node_code: Source code of the target node.
-        
-    Returns:
-        tuple: (caller_snippets list, callee_signatures list)
+    Code around a node, to help the AI explain it: up to 5 callers with their
+    source, and up to 5 callees with only their signature and first comments.
+    Returns (callers, callees).
     """
-    # Use module-level lookup (built once per scan, not per click)
     nodes_by_id = _nodes_by_id
     
     MAX_CALLERS = 5
     MAX_CALLEES = 5
     MAX_CALLER_LINES = 50
     
-    # --- Callers: Who calls this function? ---
     callers = reverse_call_graph.get(node_id, [])
     caller_snippets = []
     for caller_id in callers[:MAX_CALLERS]:
@@ -1432,7 +1298,6 @@ def build_contextual_prompt(node_id, node_label, node_type, node_code):
                 'code': code
             })
     
-    # --- Callees: What does this function call? ---
     callees = call_graph.get(node_id, [])
     callee_signatures = []
     for callee_id in callees[:MAX_CALLEES]:
@@ -1440,7 +1305,6 @@ def build_contextual_prompt(node_id, node_label, node_type, node_code):
         if callee_node and callee_node.get('code'):
             code = callee_node['code']
             lines = code.split('\n')
-            # Extract just the signature + leading docstring/comments
             sig_lines = [lines[0]]
             if len(lines) > 1:
                 for i in range(1, min(len(lines), 8)):
@@ -1459,6 +1323,7 @@ def build_contextual_prompt(node_id, node_label, node_type, node_code):
     return caller_snippets, callee_signatures
 
 class ChatRequest(BaseModel):
+    """The conversation so far, and what is selected (buildChatContext in App.js)."""
     messages: list[dict]
     context: dict
 
@@ -1468,9 +1333,7 @@ class NodeSourceRequest(BaseModel):
 
 @app.post("/node-source")
 async def node_source(req: NodeSourceRequest):
-    """
-    Returns the source code for a specific node, or the entire file if it's a file node.
-    """
+    """The source of a node, or of the whole file for a file node."""
     node = _nodes_by_id.get(req.node_id)
     if not node:
         return {"error": "Node not found", "code": ""}
@@ -1481,8 +1344,8 @@ async def node_source(req: NodeSourceRequest):
 @app.post("/get-details")
 async def get_details(req: DetailRequest):
     """
-    Analyzes a specific code node using an LLM (Ollama).
-    Streams the explanation via SSE.
+    Explains a node with the AI model. Streams server-sent events: `content`
+    with the next piece of text, then `done`, or `error`.
     """
     def generate():
         if not _is_ollama_alive():
@@ -1490,7 +1353,7 @@ async def get_details(req: DetailRequest):
             return
         try:
             actual_path = req.file_path
-            if not os.path.exists(actual_path):
+            if not os.path.exists(actual_path):  # a repository cloned from GitHub
                  rel_path = req.node_id.split(':')[1]
                  actual_path = os.path.join(TEMP_REPO_DIR, rel_path)
 
@@ -1501,7 +1364,6 @@ async def get_details(req: DetailRequest):
             if documentation_md:
                 doc_context += f"\n\nPROJECT DOCUMENTATION:\n---\n{documentation_md}\n---"
 
-            # O(1) node lookup via module-level index
             node_code = _nodes_by_id.get(req.node_id, {}).get("code", "")
 
             if node_code:
@@ -1584,13 +1446,9 @@ async def get_details(req: DetailRequest):
 
 def _detect_chat_intent(messages: list) -> str:
     """
-    Classifies the user's latest question into one of three modes:
-    - 'bug'          → simulation, variable tracking, failure analysis
-    - 'architecture' → relationships, dependencies, module design
-    - 'explain'      → purpose, inputs, outputs (default)
-
-    Uses compiled regex with word boundaries so e.g. 'race' doesn't
-    match inside 'brace_count'.
+    What the latest question is about: 'bug', 'architecture' or 'explain'.
+    Matches whole words, so `brace_count` does not count as a race condition.
+    Not used at the moment: the prompt lets the model work this out itself.
     """
     if not messages:
         return 'explain'
@@ -1624,8 +1482,9 @@ def _detect_chat_intent(messages: list) -> str:
 @app.post("/chat")
 async def chat(req: ChatRequest):
     """
-    Handles AI chat messages using Ollama.
-    Streams the response back via SSE.
+    Answers a chat message about the selected node, streaming the same events as
+    /get-details. The prompt holds the node's source, up to 3 callers and 1
+    callee, and the last 12 messages.
     """
     def generate():
         if not _is_ollama_alive():
@@ -1634,16 +1493,10 @@ async def chat(req: ChatRequest):
         try:
             ctx = req.context
 
-            # ----------------------------------------------------------------
-            # No node selected — chat requires a focused node
-            # ----------------------------------------------------------------
             if not ctx.get('nodeId'):
                 yield f"data: {json.dumps({'error': 'Select a node in the graph to start chatting.'})}\n\n"
                 return
 
-            # ----------------------------------------------------------------
-            # Shared Analysis Principles — injected into every prompt
-            # ----------------------------------------------------------------
             ANALYSIS_PRINCIPLES = (
                 "## Conversation Routing\n\n"
                 "Determine whether the user is requesting code analysis or general conversation.\n\n"
@@ -1709,15 +1562,11 @@ async def chat(req: ChatRequest):
                 "* Sound like an experienced developer reviewing code, not a compliance document.\n"
             )
 
-            # ----------------------------------------------------------------
-            # NODE MODE — build system prompt from context
-            # ----------------------------------------------------------------
             node_label = ctx.get('nodeLabel', 'Unknown')
             node_type  = ctx.get('nodeType', 'Unknown')
             file_path  = ctx.get('filePath', 'Unknown')
             code       = ctx.get('code', '')
 
-            # Detect file extension for code fence language tag
             ext = file_path.rsplit('.', 1)[-1].lower() if '.' in file_path else ''
             EXT_LANG = {
                 'py': 'python', 'js': 'javascript', 'jsx': 'javascript',
@@ -1727,24 +1576,21 @@ async def chat(req: ChatRequest):
             }
             lang = EXT_LANG.get(ext, ext or 'text')
 
-            # ----------------------------------------------------------------
-            # Caller / Callee context — full function bodies from server memory
-            # ----------------------------------------------------------------
             MAX_CALLER_SNIPPETS = 3
             MAX_CALLEE_SNIPPETS = 1
-            MAX_SNIPPET_CHARS   = 1500  # safety cap per body
+            MAX_SNIPPET_CHARS   = 1500
 
             node_id = ctx.get('nodeId', '')
 
             def _get_lang_for_node(nid: str) -> str:
-                """Infer markdown language tag from the node's file path."""
+                """The language to mark a node's code block with."""
                 node_obj = _nodes_by_id.get(nid, {})
                 np = node_obj.get('path', '') or ''
                 ne = np.rsplit('.', 1)[-1].lower() if '.' in np else ''
                 return EXT_LANG.get(ne, ne or 'text')
 
             def _format_snippet(nid: str, role: str) -> str:
-                """Return a markdown section for one caller/callee function body."""
+                """A Markdown section with the source of one caller or callee."""
                 node_obj = _nodes_by_id.get(nid)
                 if not node_obj:
                     return ''
@@ -1759,9 +1605,8 @@ async def chat(req: ChatRequest):
                     f"```{nlang}\n{body}\n```\n"
                 )
 
-            # Callers — from server-side reverse_call_graph (not frontend payload)
             raw_callers = list(reverse_call_graph.get(node_id, []))
-            # Prioritise: same file first, then by outgoing degree (descending)
+            # Callers in the same file first, then the ones that call the most
             def _caller_priority(cid: str):
                 is_same_file = 1 if file_path in cid else 0
                 degree = len(call_graph.get(cid, []))
@@ -1769,7 +1614,6 @@ async def chat(req: ChatRequest):
             raw_callers.sort(key=_caller_priority)
             selected_callers = raw_callers[:MAX_CALLER_SNIPPETS]
 
-            # Callees — from server-side call_graph
             raw_callees = list(call_graph.get(node_id, []))
             selected_callees = raw_callees[:MAX_CALLEE_SNIPPETS]
 
@@ -1799,17 +1643,15 @@ async def chat(req: ChatRequest):
                 for ceid in selected_callees:
                     callee_text += _format_snippet(ceid, 'callee')
 
-            # Format graph name list (still useful for orientation)
             neighbors_text = ''
             raw_neighbors = ctx.get('neighbors', [])
             if isinstance(raw_neighbors, dict):
-                # callers-graph perspective mode
+                # Sent while a call graph is open
                 perspective = raw_neighbors.get('perspective', 'unknown')
                 nodes_list  = raw_neighbors.get('nodes', [])
                 neighbors_text = f"\n## Graph Context ({perspective} call graph)\n"
                 neighbors_text += '\n'.join(f'- `{n}`' for n in nodes_list[:15])
 
-            # Assemble: role + principles + evidence
             system_prompt = (
                 "You are a code intelligence assistant embedded in Loom.\n\n"
                 f"{ANALYSIS_PRINCIPLES}"
@@ -1829,9 +1671,7 @@ async def chat(req: ChatRequest):
             system_prompt += caller_text
             system_prompt += callee_text
 
-            # Build messages array: System prompt + trimmed conversation history
-            # Trim BEFORE prepending system message so the system message is never
-            # counted against MAX_HISTORY and is always present in full.
+            # Shortened before the system prompt is added, so that always stays
             MAX_HISTORY = 12
             trimmed_messages = req.messages[-MAX_HISTORY:]
             messages = [{"role": "system", "content": system_prompt}] + trimmed_messages
@@ -1872,7 +1712,7 @@ async def chat(req: ChatRequest):
 
 @app.get("/ollama-status")
 def ollama_status():
-    # A sync `def`, so the check runs in a thread and does not block others
+    """Whether Ollama runs. Not `async`, so a slow check blocks nothing else."""
     return {"running": _is_ollama_alive()}
 
 @app.post("/close-workspace")
@@ -1913,18 +1753,17 @@ async def purge_graph_cache():
         return {"status": "error", "message": "Could not delete the graph cache."}
 
 class ExportRequest(BaseModel):
-    node_ids: list[str] = []  # Empty = full graph, otherwise subgraph
+    node_ids: list[str] = []  # empty for the whole graph
 
 @app.post("/export-graph")
 async def export_graph(req: ExportRequest = None):
     """
-    Exports the current graph in canonical JSON format.
-    Supports full graph or subgraph export via node_ids filter.
+    The open graph as JSON for other tools: every symbol, and the calls between
+    them. With `node_ids`, only those nodes and the calls among them.
     """
     if not all_nodes:
         return {"error": "No graph loaded. Scan a repository first."}
     
-    # Determine primary language from file extensions
     ext_counts = {}
     for node in all_nodes:
         if node.get("type") == "file":
@@ -1937,10 +1776,8 @@ async def export_graph(req: ExportRequest = None):
                 "rs": "Rust", "c": "C", "cpp": "C++"}
     primary_lang = lang_map.get(primary_lang, primary_lang.upper())
     
-    # Get repo name from path
     repo_name = os.path.basename(current_repo_path.rstrip("/")) if current_repo_path else "unknown"
     
-    # Filter nodes if subgraph requested
     node_ids_filter = set(req.node_ids) if req and req.node_ids else None
     
     if node_ids_filter:
@@ -1951,7 +1788,6 @@ async def export_graph(req: ExportRequest = None):
         export_nodes = all_nodes
         export_edges = [l for l in all_links if l.get("type") == "call"]
     
-    # Format to canonical schema
     formatted_nodes = []
     for node in export_nodes:
         if node.get("type") not in ("root", "file"):

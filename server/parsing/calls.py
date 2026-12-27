@@ -41,6 +41,7 @@ _COMMON_METHODS = frozenset("""
 
 
 def _location(node) -> tuple:
+    """The file of a node, and the group of languages it belongs to."""
     path = node["id"].split(":", 2)[1]
     ext = path.rsplit(".", 1)[-1].lower()
     return path, _FAMILY_OF.get(ext, ext)

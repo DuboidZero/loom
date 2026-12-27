@@ -19,6 +19,7 @@ def _last_name(node):
 
 
 def _attribute_ref(node: ast.Attribute) -> str:
+    """How calls.py expects a method call: `a.b.c` -> `b.c`."""
     receiver = _last_name(node.value) or ""
     # super().save() looks the method up on the class, like self.save()
     if receiver in ("self", "cls", "super"):
@@ -42,6 +43,7 @@ def _local_names(func) -> set:
 
 
 def parse_python(source: str, graph: FileGraph) -> None:
+    """Adds the symbols in a Python file to `graph`, with everything they refer to."""
     lines = source.splitlines()
 
     def code_of(node):
@@ -70,7 +72,7 @@ def parse_python(source: str, graph: FileGraph) -> None:
     def define(node, scope, in_function, hidden):
         decorators = [_last_name(d) for d in node.decorator_list]
         tags = [f"@{d}" for d in decorators if d]
-        # Same label as before: only called attribute decorators, e.g. [@get]
+        # Only decorators like @app.get("/") are part of the label, as [@get]
         prefix = ""
         for dec in node.decorator_list:
             if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute):
