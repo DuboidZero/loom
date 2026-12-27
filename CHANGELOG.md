@@ -15,6 +15,14 @@ This file is automatically updated by [Release Please](https://github.com/google
 
 The following entries were written manually before automated changelogs were introduced.
 
+## [5.1.1](https://github.com/DuboidZero/loom/compare/loom-v5.1.0...loom-v5.1.1) (2026-12-27)
+
+
+### ### Features
+
+* accept API requests only from the Loom app ([a26db66](https://github.com/DuboidZero/loom/commit/a26db66731f1ccab53c6de0ab18ff9c34b53227f))
+* limit scanned repositories to allowed folders (extend with LOOM_ALLOWED_ROOTS) ([a26db66](https://github.com/DuboidZero/loom/commit/a26db66731f1ccab53c6de0ab18ff9c34b53227f))
+
 ## [5.1.0](https://github.com/DuboidZero/loom/compare/loom-v5.0.0...loom-v5.1.0) (2026-10-08)
 
 
