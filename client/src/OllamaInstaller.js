@@ -1,64 +1,51 @@
 /**
- * OllamaInstaller Component
+ * Second screen of every start: checks that Ollama and the AI model are there.
  *
- * Handles first-launch Ollama detection and installation.
- *
- * Windows: Uses PowerShell for detection, downloads OllamaSetup.exe silently,
- *          pulls the required model.
- * Linux:   Uses /bin/sh to check for the ollama binary. Auto-install is NOT
- *          supported on Linux — the user is prompted with manual instructions.
- *          If Ollama is already installed, the model pull is done via CLI.
- * macOS:   Same as Linux path (sh-based detection, no auto-install).
- *
- * Features:
- * - Consent modal before installation
- * - Progress UI with live status updates
- * - 10-minute timeout watchdog (Windows)
- * - localStorage persistence for installation state
- * - Error handling with retry capability
- * - Model verification
+ * On Windows it offers to install what is missing. On Linux and macOS, Ollama
+ * has to be installed by hand, but the model can be downloaded from here. There,
+ * and after a failed installation, the screen can be skipped: only the AI
+ * features need Ollama.
  */
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { Command } from '@tauri-apps/plugin-shell';
 
-// ---------------------------------------------------------------------------
-// OS Detection
-// ---------------------------------------------------------------------------
 const IS_WINDOWS = navigator.userAgent.toLowerCase().includes('windows') ||
   (typeof window !== 'undefined' && window.navigator.platform.toLowerCase().startsWith('win'));
 
-// Installation states
 const STATES = {
   CHECKING: 'checking',
-  CONSENT: 'consent',               // Need full install (Ollama + model)
-  CONSENT_MODEL: 'consent_model',   // Ollama installed, just need model
+  CONSENT: 'consent',               // Windows: install Ollama and the model
+  CONSENT_MODEL: 'consent_model',   // Windows: only the model is missing
   INSTALLING: 'installing',
-  MANUAL_REQUIRED: 'manual',        // Linux/macOS: show install instructions
+  MANUAL_REQUIRED: 'manual',        // Linux, macOS: show instructions
   READY: 'ready',
   ERROR: 'error'
 };
 
+// Must match MODEL in server/main.py, or the AI features ask for a model that
+// was never installed (server/tests/test_model.py checks this)
+export const MODEL_NAME = 'qwen2.5-coder:7b';
+const MODEL_SIZE = '~4.7GB';
+
+// Lines that the Windows install scripts print, and what to show for them
 const PROGRESS_STAGES = {
   DOWNLOADING: { percent: 25, text: 'Downloading Ollama...' },
   INSTALLING:  { percent: 50, text: 'Installing Ollama...' },
   SERVING:     { percent: 70, text: 'Starting Ollama...' },
-  PULLING_MODEL: { percent: 85, text: 'Downloading AI model (~3GB)...' },
+  PULLING_MODEL: { percent: 85, text: `Downloading AI model (${MODEL_SIZE})...` },
   MODEL_READY: { percent: 100, text: 'AI Engine Ready!' }
 };
 
 const MODEL_ONLY_STAGES = {
   SERVING:     { percent: 30, text: 'Starting Ollama...' },
-  PULLING_MODEL: { percent: 60, text: 'Downloading AI model (~3GB)...' },
+  PULLING_MODEL: { percent: 60, text: `Downloading AI model (${MODEL_SIZE})...` },
   MODEL_READY: { percent: 100, text: 'AI Engine Ready!' }
 };
 
 const STORAGE_KEY = 'loom_ollama_installed';
-const MODEL_NAME = 'gemma4:e2b';
-const INSTALL_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
+const INSTALL_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour, for slow connections
 
-// ---------------------------------------------------------------------------
-// Detection helpers
-// ---------------------------------------------------------------------------
 async function checkOllamaInstalledUnix() {
   try {
     const cmd = Command.create('sh', ['-c', 'which ollama || command -v ollama']);
@@ -89,18 +76,18 @@ async function checkOllamaInstalledWindows() {
   }
 }
 
-async function checkOllamaInstalled() {
+/** Whether Ollama is installed. It does not have to be running. */
+export async function checkOllamaInstalled() {
   return IS_WINDOWS ? checkOllamaInstalledWindows() : checkOllamaInstalledUnix();
 }
 
 async function checkModelInstalledUnix() {
   try {
-    // Check via ollama list — works even if serve isn't running
-    const cmd = Command.create('sh', ['-c', `ollama list 2>/dev/null | grep -q '${MODEL_NAME.split(':')[0]}' && echo FOUND || echo NOT_FOUND`]);
+    const cmd = Command.create('sh', ['-c', `ollama list 2>/dev/null | awk '{print $1}' | grep -qxF '${MODEL_NAME}' && echo FOUND || echo NOT_FOUND`]);
     const output = await cmd.execute();
     if (output.stdout.trim() === 'FOUND') return true;
 
-    // Fallback: check manifest on disk (~/.ollama/models/...)
+    // `ollama list` needs a running server. Without one, look for the files.
     const [family, tag = 'latest'] = MODEL_NAME.split(':');
     const manifestCmd = Command.create('sh', [
       '-c',
@@ -135,9 +122,6 @@ async function checkModelInstalled() {
   return IS_WINDOWS ? checkModelInstalledWindows() : checkModelInstalledUnix();
 }
 
-// ---------------------------------------------------------------------------
-// Main component
-// ---------------------------------------------------------------------------
 export default function OllamaInstaller({ onReady }) {
   const [state, setState] = useState(STATES.CHECKING);
   const [progress, setProgress] = useState(0);
@@ -148,42 +132,45 @@ export default function OllamaInstaller({ onReady }) {
   const childProcessRef = useRef(null);
   const timeoutRef = useRef(null);
 
-  useEffect(() => {
-    const checkStatus = async () => {
-      if (localStorage.getItem(STORAGE_KEY) === 'true') {
-        const isOllamaInstalled = await checkOllamaInstalled();
-        if (isOllamaInstalled) {
-          const isModelInstalled = await checkModelInstalled();
-          if (isModelInstalled) {
-            setState(STATES.READY);
-            setTimeout(() => onReady(), 500);
-            return;
-          }
-          setModelOnly(true);
-          setState(IS_WINDOWS ? STATES.CONSENT_MODEL : STATES.MANUAL_REQUIRED);
-          return;
-        }
-        localStorage.removeItem(STORAGE_KEY);
-      }
-
+  /** Looks for Ollama and the model, and shows the screen that fits. */
+  const checkStatus = useCallback(async () => {
+    if (localStorage.getItem(STORAGE_KEY) === 'skipped') {
+      onReady();
+      return;
+    }
+    if (localStorage.getItem(STORAGE_KEY) === 'true') {
       const isOllamaInstalled = await checkOllamaInstalled();
       if (isOllamaInstalled) {
         const isModelInstalled = await checkModelInstalled();
         if (isModelInstalled) {
-          localStorage.setItem(STORAGE_KEY, 'true');
           setState(STATES.READY);
           setTimeout(() => onReady(), 500);
-        } else {
-          setModelOnly(true);
-          setState(IS_WINDOWS ? STATES.CONSENT_MODEL : STATES.MANUAL_REQUIRED);
+          return;
         }
-      } else {
-        setState(IS_WINDOWS ? STATES.CONSENT : STATES.MANUAL_REQUIRED);
+        setModelOnly(true);
+        setState(IS_WINDOWS ? STATES.CONSENT_MODEL : STATES.MANUAL_REQUIRED);
+        return;
       }
-    };
+      localStorage.removeItem(STORAGE_KEY);
+    }
 
-    checkStatus();
+    const isOllamaInstalled = await checkOllamaInstalled();
+    if (isOllamaInstalled) {
+      const isModelInstalled = await checkModelInstalled();
+      if (isModelInstalled) {
+        localStorage.setItem(STORAGE_KEY, 'true');
+        setState(STATES.READY);
+        setTimeout(() => onReady(), 500);
+      } else {
+        setModelOnly(true);
+        setState(IS_WINDOWS ? STATES.CONSENT_MODEL : STATES.MANUAL_REQUIRED);
+      }
+    } else {
+      setState(IS_WINDOWS ? STATES.CONSENT : STATES.MANUAL_REQUIRED);
+    }
   }, [onReady]);
+
+  useEffect(() => { checkStatus(); }, [checkStatus]);
 
   useEffect(() => {
     return () => {
@@ -194,21 +181,21 @@ export default function OllamaInstaller({ onReady }) {
     };
   }, []);
 
-  // ---------------------------------------------------------------------------
-  // Linux/macOS: pull model via CLI if ollama is already installed
-  // ---------------------------------------------------------------------------
+  /** Downloads the model on Linux and macOS, where Ollama is installed already. */
   const handlePullModelUnix = async () => {
     setState(STATES.INSTALLING);
     setProgress(30);
     setStatusText('Starting Ollama serve...');
 
     try {
-      // Start ollama serve in background (ignore errors if already running)
-      const serveCmd = Command.create('sh', ['-c', 'ollama serve &>/dev/null &']);
-      await serveCmd.execute().catch(() => {});
+      // Does nothing if a server is running already. Downloading needs one.
+      await invoke('run_ollama_serve').catch(() => {});
+      await Command.create('sh', [
+        '-c', 'for i in $(seq 40); do ollama list >/dev/null 2>&1 && exit; sleep 0.5; done'
+      ]).execute();
 
       setProgress(50);
-      setStatusText(`Pulling model ${MODEL_NAME}... (~3GB, may take several minutes)`);
+      setStatusText(`Pulling model ${MODEL_NAME}... (${MODEL_SIZE}, may take several minutes)`);
 
       const pullCmd = Command.create('sh', ['-c', `ollama pull ${MODEL_NAME}`]);
 
@@ -220,9 +207,20 @@ export default function OllamaInstaller({ onReady }) {
         setState(STATES.ERROR);
       }, INSTALL_TIMEOUT_MS);
 
-      pullCmd.stdout.on('data', (line) => {
-        const trimmed = line.trim();
-        if (trimmed) setStatusText(trimmed.slice(0, 80));
+      // Ollama reports its progress on stderr, redrawing all of its lines with
+      // terminal control codes. The one with a percentage says the most.
+      let reason = '';
+      pullCmd.stderr.on('data', (line) => {
+        // eslint-disable-next-line no-control-regex
+        const parts = line.split(/\x1b\[[0-9;?]*[a-zA-Z]|\r/).map(part => part.trim()).filter(Boolean);
+        reason = parts.find(part => part.startsWith('Error:')) || reason;
+        const download = parts.filter(part => /\d+%/.test(part)).pop();
+        if (download) {
+          setProgress(parseInt(download.match(/(\d+)%/)[1], 10));
+          setStatusText(download.replace(/▕.*▏/, ' ').replace(/\s+/g, ' '));
+        } else if (parts.length > 0 && !parts.includes('pulling manifest')) {
+          setStatusText(parts.pop().slice(0, 80));
+        }
       });
 
       pullCmd.on('close', (data) => {
@@ -234,7 +232,7 @@ export default function OllamaInstaller({ onReady }) {
           setState(STATES.READY);
           setTimeout(() => onReady(), 500);
         } else {
-          setErrorMessage(`Model pull failed (exit ${data.code}). Run: ollama pull ${MODEL_NAME}`);
+          setErrorMessage(`Model pull failed (${reason || `exit ${data.code}`}). Run: ollama pull ${MODEL_NAME}`);
           setState(STATES.ERROR);
         }
       });
@@ -255,9 +253,7 @@ export default function OllamaInstaller({ onReady }) {
     }
   };
 
-  // ---------------------------------------------------------------------------
-  // Windows: full PowerShell install path (unchanged)
-  // ---------------------------------------------------------------------------
+  /** Installs Ollama, unless only the model is missing, and downloads the model. */
   const handleInstallWindows = async () => {
     setState(STATES.INSTALLING);
     setProgress(5);
@@ -376,8 +372,7 @@ try {
   };
 
   const handleSkip = () => {
-    // Allow the user to skip Ollama — graph works fine, only AI analysis is disabled
-    localStorage.setItem(STORAGE_KEY, 'true');
+    localStorage.setItem(STORAGE_KEY, 'skipped');
     onReady();
   };
 
@@ -385,6 +380,12 @@ try {
     setErrorMessage('');
     setProgress(0);
     handleInstall();
+  };
+
+  const handleDetect = () => {
+    setModelOnly(false);
+    setState(STATES.CHECKING);
+    checkStatus();
   };
 
   const handleCancel = async () => {
@@ -396,9 +397,6 @@ try {
     }
   };
 
-  // ---------------------------------------------------------------------------
-  // Render
-  // ---------------------------------------------------------------------------
   return (
     <div className="installer-overlay">
       <div className="installer-container">
@@ -441,7 +439,7 @@ try {
             <h1 className="installer-title">AI Model Required</h1>
             <p className="installer-description">
               Ollama is installed, but the AI model is missing.<br /><br />
-              This will download ~3GB for the language model.
+              This will download {MODEL_SIZE} for the language model.
             </p>
             <div className="installer-buttons">
               <button className="installer-btn-primary" onClick={handleInstall}>Download AI Model</button>
@@ -453,10 +451,10 @@ try {
         {/* Linux/macOS: manual install instructions */}
         {state === STATES.MANUAL_REQUIRED && !IS_WINDOWS && (
           <div className="installer-content">
-            <h1 className="installer-title">Ollama Not Found</h1>
+            <h1 className="installer-title">{modelOnly ? 'AI Model Not Found' : 'Ollama Not Found'}</h1>
             <p className="installer-description" style={{ whiteSpace: 'pre-wrap', textAlign: 'left', fontSize: 12 }}>
               {modelOnly
-                ? `Ollama is installed but the model (${MODEL_NAME}) is missing.\n\nTo download the model, run in a terminal:\n\n  ollama pull ${MODEL_NAME}\n\nThen click Retry below.`
+                ? `Ollama is installed but the model (${MODEL_NAME}) is missing.\n\nTo download the model, run in a terminal:\n\n  ollama pull ${MODEL_NAME}\n\nThen click Retry Detection. Or let Loom download it: Pull Model Now.`
                 : `Loom uses Ollama for AI-powered code analysis.\n\nInstall Ollama on Linux:\n\n  curl -fsSL https://ollama.com/install.sh | sh\n\nThen pull the model:\n\n  ollama pull ${MODEL_NAME}\n\nOr skip — graph visualization works without AI.`
               }
             </p>
@@ -466,7 +464,7 @@ try {
                   Pull Model Now
                 </button>
               )}
-              <button className="installer-btn-primary" onClick={handleRetry}>
+              <button className="installer-btn-primary" onClick={handleDetect}>
                 Retry Detection
               </button>
               <button className="installer-btn-secondary" onClick={handleSkip}>

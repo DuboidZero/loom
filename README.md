@@ -78,10 +78,10 @@ Understanding a new codebase used to take days. With Loom, it takes minutes.
 | ⎇ **GitHub Import** | Paste a GitHub URL. Loom clones and analyzes the repo automatically. |
 | 🔁 **Reverse Call Graph** | Flip the graph instantly — see everything that calls a given function, not just what it calls. |
 | 🔴 **SCC Detection** | Strongly Connected Components are detected and highlighted. Spot recursive cycles and architectural knots at a glance. |
-| 📤 **JSON Export** | Export the full call graph as structured JSON for downstream tooling. |
+| 📤 **JSON & SVG Export** | Export the full call graph as structured JSON for downstream tooling, or as SVG. |
 | ⚡ **Graph Caching** | Large repos are cached after the first scan. Subsequent loads are instant. |
 | 🌐 **Multi-language Support** | Broad language support, including Python, JavaScript/TypeScript, Go, Rust, Java, C/C++, C#, and more. |
-| 🤖 **AI Code Assistant** | Ask questions about any selected node. The AI receives additional context: source, callers, callees, and git status. |
+| 🤖 **AI Code Assistant** | Ask questions about any selected node. The AI receives additional context: source, callers and callees. |
 
 ---
 
@@ -116,12 +116,11 @@ flowchart TD
     B --> C{Language Parser}
 
     C --> PY[Python AST]
-    C --> JS[JS / TS Regex]
-    C --> GO[Go / Rust / Java / C++]
-    C --> MORE[20 more languages]
+    C --> TS[tree-sitter\n15 languages]
+    C --> RE[Regex\nElixir, Zig, Scala, R, Perl]
 
-    PY & JS & GO & MORE --> D[Symbol Table]
-    D --> E[Aho-Corasick\nPattern Matcher]
+    PY & TS & RE --> D[Symbols + References]
+    D --> E[Scope-aware\nCall Resolution]
     E --> F[Call Graph Builder\nNodes + Edges]
 
     F --> G[SCC Analysis\nKosaraju's Algorithm]
@@ -146,9 +145,9 @@ Repository path or GitHub URL
         ↓
   Per-language parsing → symbol extraction
         ↓
-  Aho-Corasick multi-pattern scan → edge discovery
+  Scope-aware reference matching → edge discovery
         ↓
-  Graph: nodes (functions / classes) + edges (calls)
+  Graph: nodes (classes, methods, functions, ...) + edges (calls)
         ↓
   Kosaraju SCC pass → cycle detection
         ↓
@@ -222,8 +221,10 @@ cd client && npm install
 # 3. Backend dependencies
 cd ../server && pip install -r requirements.txt
 
-# 4. Dev mode
-cd ../client && npm run tauri dev
+# 4. Dev mode: starts the backend and the window
+cd ..
+./dev.fish   # Linux
+dev.bat      # Windows
 ```
 
 **Produce a distributable:**
@@ -247,7 +248,9 @@ Drop in a local folder or paste a GitHub URL. Loom clones and indexes it automat
 
 ### 2 · Graph Construction
 
-Loom walks every source file, extracts all function and class definitions, then runs an **Aho-Corasick multi-pattern scan** across each file body to discover call edges. This is a single O(C) pass with no backtracking — it handles repositories with 50,000+ unique symbols without breaking a sweat.
+Loom parses every source file with a real parser: Python's own `ast`, and [tree-sitter](https://tree-sitter.github.io) for 15 other languages. (Elixir, Zig, Scala, R and Perl use simpler pattern matching.) It extracts classes, methods, functions, interfaces, structs, enums, types, components, macros, constants and properties, each nested under whatever contains it.
+
+Calls are then matched from the closest scope outwards: the same class, the same file, then the rest of the repository. If several functions fit equally well, Loom draws no edge instead of guessing.
 
 ### 3 · Analysis
 
@@ -269,7 +272,6 @@ If you have [Ollama](https://ollama.com) running locally, Loom includes an AI as
 - Up to 3 caller function bodies
 - The direct callee body
 - Call graph relationships
-- Git status of the file
 - Your full conversation history
 
 It's a useful tool for getting oriented in unfamiliar code. It is not the point of Loom.
@@ -301,7 +303,7 @@ The graph is the product. Everything else — the source viewer, the AI assistan
 | 3D visualization | [Three.js](https://threejs.org) + [react-force-graph-3d](https://github.com/vasturiano/react-force-graph) |
 | Code editor | [Monaco Editor](https://microsoft.github.io/monaco-editor/) |
 | Backend | [FastAPI](https://fastapi.tiangolo.com) + [Uvicorn](https://www.uvicorn.org) |
-| Pattern matching | [pyahocorasick](https://github.com/WojciechMula/pyahocorasick) |
+| Parsing | [tree-sitter](https://tree-sitter.github.io) + Python `ast` |
 | Git integration | [GitPython](https://gitpython.readthedocs.io) |
 | AI inference | [Ollama](https://ollama.com) (local) |
 | Packaging | [PyInstaller](https://pyinstaller.org) + Tauri bundler |
@@ -330,7 +332,13 @@ uvicorn main:app --reload --port 8765
 # Frontend
 cd client
 npm start
+
+# Backend tests
+pip install -r server/requirements-dev.txt
+python -m pytest server/tests
 ```
+
+To add a language, create a definition in `server/parsing/languages/`, register its extensions in that folder's `__init__.py`, and add a sample to `server/tests/test_languages.py`.
 
 ---
 

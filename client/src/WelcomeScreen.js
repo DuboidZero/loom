@@ -1,10 +1,6 @@
 /**
- * WelcomeScreen Component
- *
- * Displayed when no workspace is loaded. Mimics the VSCode welcome page with:
- * - "Open Folder" button  (delegates dialog to App.js via onOpenFolder())
- * - "GitHub URL" input section
- * - Recent workspaces list (from localStorage)
+ * Shown while no repository is open: open a folder, clone from GitHub, or pick
+ * a recent repository. The recent ones are kept in localStorage.
  */
 import React, { useState } from 'react';
 import logo from './logo.png';
@@ -12,6 +8,7 @@ import logo from './logo.png';
 const RECENT_KEY = 'loom_recent_workspaces';
 const MAX_RECENT = 8;
 
+/** True for a github.com address, with or without `https://` in front. */
 function isGithubRepositoryUrl(value) {
   const raw = (value || '').trim();
   if (!raw) return false;
@@ -25,9 +22,6 @@ function isGithubRepositoryUrl(value) {
   }
 }
 
-/**
- * Reads recent workspaces from localStorage.
- */
 function getRecentWorkspaces() {
   try {
     return JSON.parse(localStorage.getItem(RECENT_KEY) || '[]');
@@ -41,7 +35,6 @@ export default function WelcomeScreen({ onOpenFolder, onOpenGithub }) {
   const [githubError, setGithubError] = useState('');
   const [recents, setRecents] = useState(getRecentWorkspaces);
 
-  // Just delegate to App.js — it handles the native Tauri dialog
   const handleOpenFolder = () => {
     onOpenFolder();
   };
@@ -67,11 +60,9 @@ export default function WelcomeScreen({ onOpenFolder, onOpenGithub }) {
 
   return (
     <div className="welcome-screen">
-      {/* Background grid decoration */}
       <div className="welcome-bg-grid" />
 
       <div className="welcome-content">
-        {/* Branding */}
         <div className="welcome-brand">
           <img src={logo} alt="Loom" className="welcome-logo" />
           <div>
@@ -81,7 +72,6 @@ export default function WelcomeScreen({ onOpenFolder, onOpenGithub }) {
         </div>
 
         <div className="welcome-panels">
-          {/* Start Panel */}
           <div className="welcome-panel">
             <h2 className="welcome-panel-header">Start</h2>
             <div className="welcome-actions">
@@ -92,7 +82,6 @@ export default function WelcomeScreen({ onOpenFolder, onOpenGithub }) {
                 <span className="welcome-action-label">Open Folder...</span>
               </button>
 
-              {/* GitHub section */}
               <div className="welcome-github-section">
                 <div className="welcome-action-label-row">
                   <span className="welcome-action-icon"><GithubIcon /></span>
@@ -117,7 +106,6 @@ export default function WelcomeScreen({ onOpenFolder, onOpenGithub }) {
             </div>
           </div>
 
-          {/* Recent Panel */}
           {recents.length > 0 && (
             <div className="welcome-panel">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 0 }}>
@@ -156,9 +144,7 @@ export default function WelcomeScreen({ onOpenFolder, onOpenGithub }) {
   );
 }
 
-/**
- * Saves a newly opened path to the recent workspaces list in localStorage.
- */
+/** Puts a repository at the top of the recent ones. */
 export function saveRecentWorkspace(path) {
   const name = path.replace(/\\/g, '/').split('/').pop() || path;
   let recent = getRecentWorkspaces();
@@ -168,7 +154,6 @@ export function saveRecentWorkspace(path) {
   localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
 }
 
-// --- Inline SVG Icons ---
 function FolderIcon() {
   return (
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none">

@@ -16,6 +16,7 @@
     "@testing-library/react": "^16.3.1",
     "@testing-library/user-event": "^13.5.0",
     "@uiw/react-md-editor": "^4.1.1",
+    "monaco-editor": "0.55.1",
     "react": "^19.2.3",
     "react-dom": "^19.2.3",
     "react-force-graph-3d": "^1.29.0",
@@ -27,7 +28,9 @@
     "web-vitals": "^2.1.4"
   },
   "scripts": {
+    "prestart": "node scripts/copy-editor.js",
     "start": "react-scripts start",
+    "prebuild": "node scripts/copy-editor.js",
     "build": "react-scripts build",
     "test": "react-scripts test",
     "eject": "react-scripts eject",

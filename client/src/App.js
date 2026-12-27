@@ -1,20 +1,27 @@
-import React, { useMemo, useState, useEffect, useRef, useCallback } from "react";
-import { Canvas } from "@react-three/fiber";
+import React, { Suspense, useMemo, useState, useEffect, useRef, useCallback } from "react";
+import { Canvas, useThree } from "@react-three/fiber";
 import { CameraControls, Text, PerspectiveCamera, Line, Float, ContactShadows, Billboard, Html } from "@react-three/drei";
 import { invoke } from "@tauri-apps/api/core";
 import { save, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
+import { API } from './api';
 import { applyFilters, DEFAULT_FILTER_STATE } from "./filters";
-import OllamaInstaller from './OllamaInstaller';
+import { createLayout, layoutCallGraph, uniqueNodes } from "./graphData";
+import { HIDDEN_BY_DEFAULT, LANGUAGES, NODE_TYPES, extensionOf, isCallable, isSymbol, syntaxOf } from "./nodeTypes";
+import OllamaInstaller, { checkOllamaInstalled } from './OllamaInstaller';
 import GitInstaller from './GitInstaller';
 import WelcomeScreen, { saveRecentWorkspace } from './WelcomeScreen';
 import Sidebar from './Sidebar';
 import ReactMarkdown from 'react-markdown';
 import logo from './logo.png';
+import labelFont from './fonts/NotoSans-Regular.ttf';
 import BottomDock from './BottomDock';
 
 const LAST_WORKSPACE_KEY = 'loom_last_workspace';
+const OLLAMA_OFFLINE = 'Ollama is not running'; // how the backend says so
+const CALL_PANEL_WIDTH = 'min(400px, 50%)';
 
+/** True for a github.com address, with or without `https://` in front. */
 function isGithubRepositoryUrl(value) {
   const raw = (value || '').trim();
   if (!raw) return false;
@@ -28,25 +35,27 @@ function isGithubRepositoryUrl(value) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// TopMenuBar — VSCode-style slim menu bar
-// ---------------------------------------------------------------------------
+/** Makes a name such as `operator<` safe to put in an SVG file. */
+function escapeXml(text) {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/** The menu bar along the top, with the dialog for cloning from GitHub. */
 function TopMenuBar({
   hasWorkspace, workspaceName,
   onOpenFolder, onOpenGithub, onCloseWorkspace,
   view, callPerspective, setCallPerspective,
   filterState, setFilterState,
-  gitOverlayEnabled, setGitOverlayEnabled,
   onExportJSON, onExportSVG,
   onOpenSettings, onOpenAbout,
   nodes, selectedNodes,
   loading,
+  openMenu, setOpenMenu,
 }) {
-  const [openMenu, setOpenMenu] = useState(null); // 'workspace' | 'view' | 'export' | 'settings'
   const [githubModalOpen, setGithubModalOpen] = useState(false);
   const [githubUrlInput, setGithubUrlInput] = useState('');
 
-  const closeAll = () => setOpenMenu(null);
+  const closeAll = useCallback(() => setOpenMenu(null), [setOpenMenu]);
 
   const handleGithubSubmit = () => {
     if (!githubUrlInput.trim()) return;
@@ -56,25 +65,34 @@ function TopMenuBar({
     closeAll();
   };
 
-  // Close menus on outside click
   useEffect(() => {
     const handler = () => closeAll();
     if (openMenu) {
       document.addEventListener('click', handler);
       return () => document.removeEventListener('click', handler);
     }
-  }, [openMenu]);
+  }, [openMenu, closeAll]);
+
+  // Before the other shortcuts, so that Escape closes this and nothing else
+  useEffect(() => {
+    if (!githubModalOpen) return;
+    const handler = (e) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      setGithubModalOpen(false);
+    };
+    window.addEventListener('keydown', handler, true);
+    return () => window.removeEventListener('keydown', handler, true);
+  }, [githubModalOpen]);
 
   return (
     <>
       <nav className="top-menubar" onClick={e => e.stopPropagation()}>
-        {/* Brand */}
         <div className="top-menubar__brand" onClick={() => setOpenMenu(null)}>
           <img src={logo} alt="" className="top-menubar__logo" />
           <span className="top-menubar__title">LOOM</span>
         </div>
 
-        {/* Workspace menu */}
         <div className="top-menubar__item">
           <button
             className={`top-menubar__btn${openMenu === 'workspace' ? ' top-menubar__btn--open' : ''}`}
@@ -103,7 +121,6 @@ function TopMenuBar({
           )}
         </div>
 
-        {/* View menu — only when workspace loaded */}
         {hasWorkspace && nodes.length > 0 && (
           <div className="top-menubar__item">
             <button
@@ -142,19 +159,11 @@ function TopMenuBar({
                 >
                   {filterState.cycleMode === 'show' ? '✔ ' : '  '}Expand All Cycles
                 </div>
-                <div className="top-menubar__menu-sep" />
-                <div
-                  className="top-menubar__menu-item"
-                  onClick={() => { setGitOverlayEnabled(g => !g); closeAll(); }}
-                >
-                  {gitOverlayEnabled ? '☑' : '☐'} Git Status Overlay
-                </div>
               </div>
             )}
           </div>
         )}
 
-        {/* Export menu */}
         {hasWorkspace && nodes.length > 0 && (
           <div className="top-menubar__item">
             <button
@@ -176,17 +185,14 @@ function TopMenuBar({
           </div>
         )}
 
-
         <div className="top-menubar__spacer" />
 
-        {/* Scanning indicator */}
         {loading && (
           <span style={{ fontSize: 11, color: '#666', paddingRight: 12, fontFamily: 'var(--font-mono)', animation: 'pulse 1.5s infinite' }}>
             Scanning...
           </span>
         )}
 
-        {/* Settings menu — far right, dropdown opens leftward */}
         <div className="top-menubar__item">
           <button
             className={`top-menubar__btn${openMenu === 'settings' ? ' top-menubar__btn--open' : ''}`}
@@ -204,7 +210,6 @@ function TopMenuBar({
         </div>
       </nav>
 
-      {/* GitHub URL modal */}
       {githubModalOpen && (
         <div className="top-menubar__github-modal-overlay" onClick={() => setGithubModalOpen(false)}>
           <div className="top-menubar__github-modal" onClick={e => e.stopPropagation()}>
@@ -233,83 +238,121 @@ function TopMenuBar({
   );
 }
 
-const API = "http://127.0.0.1:8000";
+/**
+ * Text in the 3D scene. It uses a font that ships with Loom: the default one is
+ * downloaded, and the whole interface waits for it, forever when offline.
+ */
+function Label(props) {
+  return <Text font={labelFont} {...props} />;
+}
+
+/** Resolves once the backend answers. It starts together with the window. */
+async function backendReady() {
+  for (let tries = 0; ; tries++) {
+    try {
+      await fetch(`${API}/`);
+      return;
+    } catch (e) {
+      if (tries >= 100) throw new Error('The Loom backend did not start.');
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+  }
+}
 
 /**
- * CameraHandler Component
- * 
- * Manages the 3D camera controls, specifically:
- * - Focusing on selected nodes
- * - Resetting view when selection clears
- * - Constraining zoom levels based on graph size
+ * How far up and back to look down on a flat group of nodes so that it fits,
+ * labels included. Sizes are measured from the middle of the group.
  */
-function CameraHandler({ selected, layout, sphereRadius, focusSignal, dockOpen }) {
+function framingOffset(halfWidth, halfDepth, aspect) {
+  const halfView = Math.tan((35 / 2) * (Math.PI / 180));  // cameras use fov 35
+  const fit = Math.max((halfWidth + 6) / aspect, (halfDepth + 6) * 0.75) / halfView;
+  const distance = Math.max(fit + halfDepth * 0.5, 50);
+  return [distance * 0.66, distance * 0.75];
+}
+
+/** Camera of the call graph. Moves to fit the graph whenever its size changes. */
+function CallGraphCamera({ width, depth }) {
   const controls = useRef();
+  const aspect = useThree(state => state.size.width / state.size.height);
   useEffect(() => {
-    // Defer via rAF: ensures CameraControls ref is populated after Three.js
-    // has committed the scene. Without this, the ref is null on first mount
-    // (e.g. after switching back from callers view) and setLookAt silently
-    // no-ops, leaving the camera at the default far-out position.
+    const frame = requestAnimationFrame(() => {
+      const [up, back] = framingOffset(width / 2 + 8, depth / 2, aspect);
+      controls.current?.setLookAt(0, up, depth / 2 + back, 0, 0, depth / 2, true);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [width, depth, aspect]);
+  return <CameraControls ref={controls} makeDefault minDistance={10} maxDistance={1000} />;
+}
+
+/**
+ * Camera of the main graph. Moves to the selected node, and shows its members
+ * as well if it has any (`reach` is how far out they lie). Without a selection
+ * it goes back to the overview. Raise `focusSignal` to focus the same node again.
+ */
+function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, dockOpen }) {
+  const controls = useRef();
+  const aspect = useThree(state => state.size.width / state.size.height);
+  useEffect(() => {
+    // The controls do not exist until the scene is drawn once, for example
+    // right after returning from the call graph
     const rafId = requestAnimationFrame(() => {
       if (selected && layout[selected.id]) {
         const [x, y, z] = layout[selected.id];
-        const zOffset = dockOpen ? 15 : 50;
-        const yOffset = dockOpen ? 2 : 10;
+        let zOffset = dockOpen ? 15 : 50;
+        let yOffset = dockOpen ? 2 : 10;
+        if (reach > 0) {
+          [yOffset, zOffset] = framingOffset(reach, reach, aspect);
+        }
         controls.current?.setLookAt(x, y + yOffset, z + zOffset, x, y, z, true);
       } else if (!selected) {
-        // Only zoom out when selection is explicitly cleared, not on signal
         const defaultDistance = sphereRadius * 3.5;
         const defaultHeight   = sphereRadius * 2;
         controls.current?.setLookAt(0, defaultHeight, defaultDistance, 0, 0, 0, true);
       }
     });
     return () => cancelAnimationFrame(rafId);
-  // focusSignal forces re-fire even when `selected` is the same object,
-  // e.g. when "View in Main Graph" is clicked for an already-selected node.
-  }, [selected, layout, sphereRadius, focusSignal, dockOpen]);
+  }, [selected, layout, reach, aspect, sphereRadius, focusSignal, dockOpen]);
   return <CameraControls ref={controls} makeDefault minDistance={10} maxDistance={sphereRadius * 10} />;
 }
 
 /**
- * Main Application Component
- * 
- * Manages the entire application state including:
- * - Repository scanning and graph data
- * - Visualization modes (Main Graph vs Callers Graph)
- * - User interactions (selection, filtering, search)
- * - Backend communication
+ * The whole window: checks that Git and Ollama are there, then shows the
+ * welcome screen or the open repository. Holds the state that the sidebar, the
+ * graphs, the inspectors and the bottom dock share.
+ *
+ * `view` is 'map' (main graph) or 'callers' (call graph of one function, in
+ * either direction). `dialog` is what covers it: 'settings', 'about' or null.
  */
 export default function App() {
-  // --- Startup Gates ---
   const [gitReady, setGitReady] = useState(false);
   const [ollamaReady, setOllamaReady] = useState(false);
 
-  const [view, setView] = useState("map"); // 'map' | 'callers' | 'welcome'
+  const [view, setView] = useState("map");
+  const [dialog, setDialog] = useState(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [leftWidth, setLeftWidth]   = useState(260);  // px — left sidebar
-  const [rightWidth, setRightWidth] = useState(360);  // px — right inspector
+  const [leftWidth, setLeftWidth]   = useState(260);
+  const [rightWidth, setRightWidth] = useState(360);
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
-  // Incrementing this forces CameraHandler to re-focus even when `selected`
-  // hasn't changed (same node reference, different context).
   const [cameraFocusSignal, setCameraFocusSignal] = useState(0);
 
-  // --- Bottom Dock State ---
+  // Bottom dock
   const [dockOpen, setDockOpen]       = useState(false);
-  const [dockHeight, setDockHeight]   = useState(320);  // px
+  const [dockHeight, setDockHeight]   = useState(320);
   const [dockTab, setDockTab]         = useState('source'); // 'source' | 'chat'
 
-  // Source editor — DECOUPLED from graph selection.
-  // selectedNode drives the inspector; openDocument drives the editor.
-  // Clicking a node in the graph does NOT change openDocument.
-  // Only explicit actions ("View Source" button, Ctrl+1 with a node selected) do.
+  // What the source tab shows. Selecting another node leaves it alone: only
+  // "View Source" and Ctrl+1 replace it.
   const [openDocument, setOpenDocument] = useState(null); // { node, code, language }
 
-  // AI Chat — history persists across node changes
+  // AI chat. The conversation continues when another node is selected.
   const [chatMessages, setChatMessages] = useState([]);   // [{role, content}]
   const [chatInput, setChatInput]       = useState('');
   const [chatLoading, setChatLoading]   = useState(false);
-  // Tracks the node that was active when the most recent chat message was sent.
-  // When this differs from `selected`, the context-switched banner appears.
+  // Why the assistant cannot answer: { status, pending }, where `pending` is
+  // the question to answer once Ollama runs
+  const [ollamaNotice, setOllamaNotice] = useState(null);
+  // The node that the last question was about. The chat points it out when
+  // another one is selected.
   const [chatContextNode, setChatContextNode] = useState(null);
 
   const [config, setConfig] = useState({
@@ -317,64 +360,51 @@ export default function App() {
     customGitPath: ""
   });
 
-  // --- Main Graph Data ---
+  // The open repository
   const [nodes, setNodes] = useState([]);
   const [links, setLinks] = useState([]);
   const [repoPath, setRepoPath] = useState("");
   const [loading, setLoading] = useState(false);
 
-  // Buffer for incremental streaming: accumulates incoming nodes/links between
-  // 250ms flush ticks so the 3D layout only recalculates ~4 times per second.
-  const streamBufferRef = useRef({ nodes: [], links: [] });
-  const [scanProgress, setScanProgress] = useState({ files: 0, total: 0, phase: '' });
+  // Raised whenever the workspace changes, so a slow scan cannot fill the
+  // graph after it was closed or replaced
+  const scanIdRef = useRef(0);
 
-  // Derived workspace display name — memoised so the regex+split doesn't run on every render
   const workspaceName = useMemo(
     () => repoPath ? repoPath.replace(/\\/g, '/').split('/').pop() || repoPath : null,
     [repoPath]
   );
 
-  // --- Interaction State ---
+  // Selection, and the AI analysis of the selected node
   const [selected, setSelected] = useState(null);
-  const abortRef = useRef(null); // Cancels in-flight AI analysis fetch when a new node is clicked
+  const abortRef = useRef(null); // stops the analysis of the previous node
   const [details, setDetails] = useState("");
-  const [search, setSearch] = useState("");
 
-  // --- Filtering State (Main Graph) ---
+  // Filters of the main graph
   const [hiddenLangs, setHiddenLangs] = useState(new Set());
-  const [hiddenTypes, setHiddenTypes] = useState(new Set());
-  const [showFilterMenu, setShowFilterMenu] = useState(false);
+  const [hiddenTypes, setHiddenTypes] = useState(new Set(HIDDEN_BY_DEFAULT));
+  const [showRelationships, setShowRelationships] = useState(true);
 
-  // --- Export & Selection State ---
-  const [selectedNodes, setSelectedNodes] = useState(new Set()); // Multi-select for subgraph export
-  const [gitStatus, setGitStatus] = useState({}); // nodeId -> 'M'|'A'|'D'
-  const [showExportMenu, setShowExportMenu] = useState(false);
-  const [isGitRepo, setIsGitRepo] = useState(false);
+  const [selectedNodes, setSelectedNodes] = useState(new Set()); // shift-clicked, to export only these
 
-  // --- Consolidated Dropdown State ---
-  const [showModeMenu, setShowModeMenu] = useState(false);
-  const [showSettingsMenu, setShowSettingsMenu] = useState(false);
+  const [openMenu, setOpenMenu] = useState(null); // 'workspace' | 'view' | 'export' | 'settings'
   const [clearingCache, setClearingCache] = useState(false);
-  const [gitOverlayEnabled, setGitOverlayEnabled] = useState(true);
-  const [gitLegendExpanded, setGitLegendExpanded] = useState(false);
 
-  // --- Callers Graph State (Canvas-based) ---
+  // Call graph
   const [callersGraphData, setCallersGraphData] = useState(null);
   const [callersSourceFile, setCallersSourceFile] = useState(null);
   const [callersLoading, setCallersLoading] = useState(false);
-  const [callersDepth, setCallersDepth] = useState(2); // Rule 1: Default to 2
+  const [callersDepth, setCallersDepth] = useState(2);
   const [expandedSCCs, setExpandedSCCs] = useState(new Set());
   const [hoveredCycleNode, setHoveredCycleNode] = useState(null);
   const [inspectorNode, setInspectorNode] = useState(null);
   const [callPerspective, setCallPerspective] = useState("reverse"); // 'reverse' | 'forward'
 
-  // --- Filter State (Callers Graph) ---
   const [filterState, setFilterState] = useState({
     ...DEFAULT_FILTER_STATE,
-    maxDepth: 10  // Synced with callersDepth slider
+    maxDepth: 10
   });
 
-  // --- Keybinds Configuration ---
   const [keybinds, setKeybinds] = useState({
     forward: 'f',
     reverse: 'r',
@@ -382,46 +412,24 @@ export default function App() {
     export: 'e'
   });
 
-  // --- Memoized Calculations ---
-
-  // Compute filtered graph for rendering and stats
   const filteredGraph = useMemo(() => {
     if (!callersGraphData) return null;
     const filterConfig = { ...filterState, expandedSCCs };
     return applyFilters(callersGraphData.nodes, callersGraphData.edges, filterConfig);
   }, [callersGraphData, filterState, expandedSCCs]);
 
-  // Flush the stream buffer into React state every 250ms while a scan is running.
-  // This batches SSE events so the 3D layout useMemo doesn't fire hundreds of times.
-  useEffect(() => {
-    if (!loading) return;
-    const interval = setInterval(() => {
-      const { nodes: bn, links: bl } = streamBufferRef.current;
-      if (bn.length > 0 || bl.length > 0) {
-        streamBufferRef.current = { nodes: [], links: [] }; // clear first to avoid races
-        setNodes(prev => {
-          const existing = new Set(prev.map(n => n.id));
-          return [...prev, ...bn.filter(n => !existing.has(n.id))];
-        });
-        setLinks(prev => [...prev, ...bl]);
-      }
-    }, 250);
-    return () => clearInterval(interval);
-  }, [loading]);
-
-  // --- Bottom Dock Handlers ---
+  /** Resizes the dock while its top edge is dragged. Opens it if needed. */
   const startDockResize = useCallback((e) => {
     e.preventDefault();
     const startY = e.clientY;
     const startHeight = dockHeight;
     const maxH = window.innerHeight * 0.8;
 
-    // Add .no-transition class during drag to prevent jank
+    // Its height is animated otherwise, and lags behind the pointer
     const dockEl = document.querySelector('.bottom-dock');
     if (dockEl) dockEl.classList.add('no-transition');
 
     const onMove = (ev) => {
-      // Moving up (negative deltaY) increases dock height
       const deltaY = startY - ev.clientY;
       const next = Math.max(140, Math.min(maxH, startHeight + deltaY));
       setDockHeight(next);
@@ -434,7 +442,7 @@ export default function App() {
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       if (dockEl) dockEl.classList.remove('no-transition');
-      // Trigger a resize event to ensure Monaco updates its layout
+      // The source editor only adapts to its new size on this event
       window.dispatchEvent(new Event('resize'));
     };
 
@@ -444,17 +452,11 @@ export default function App() {
     document.addEventListener('mouseup', onUp);
   }, [dockHeight, dockOpen]);
 
+  /** Shows the source of a node in the dock. */
   const openSource = useCallback(async (node) => {
     if (!node) return;
-    let language = 'javascript';
-    if (node.type === 'function' || node.type === 'class') {
-      const ext = node.id.split(':')[1]?.split('.').pop() || '';
-      language = ext === 'py' ? 'python' : ext === 'ts' || ext === 'tsx' ? 'typescript' : 'javascript';
-    } else if (node.type === 'file') {
-      const ext = node.label.split('.').pop();
-      language = ext === 'py' ? 'python' : ext === 'ts' || ext === 'tsx' ? 'typescript' : 'javascript';
-    }
-    
+    const language = syntaxOf(isSymbol(node) ? node.id.split(':')[1] : node.label) || 'plaintext';
+
     let code = node.code;
     if (!code) {
       const isGithub = isGithubRepositoryUrl(repoPath);
@@ -479,6 +481,22 @@ export default function App() {
     setDockOpen(true);
   }, [repoPath]);
 
+  // The buttons and shortcuts for the dock close it again if it already shows
+  // what they are for
+  const showsSource = dockOpen && dockTab === 'source' && !!selected && openDocument?.node.id === selected.id;
+  const showsChat = dockOpen && dockTab === 'chat';
+
+  const toggleSource = useCallback(() => {
+    if (showsSource) setDockOpen(false);
+    else openSource(selected);
+  }, [showsSource, openSource, selected]);
+
+  const toggleChat = useCallback(() => {
+    if (!showsChat) setDockTab('chat');
+    setDockOpen(!showsChat);
+  }, [showsChat]);
+
+  /** What the AI is told about the selection. ChatRequest in server/main.py. */
   const buildChatContext = useCallback(() => {
     if (!selected) {
       return {
@@ -509,25 +527,17 @@ export default function App() {
       }));
     }
 
-    if (isGitRepo && Object.keys(gitStatus).length > 0) {
-      const fileId = selected.type === 'file' ? selected.label : selected.id.split(':')[1];
-      if (gitStatus[fileId]) {
-        context.gitStatus = gitStatus[fileId];
-      }
-    }
-
     return context;
-  }, [selected, repoPath, view, nodes.length, callersGraphData, callPerspective, links, isGitRepo, gitStatus]);
+  }, [selected, repoPath, view, nodes.length, callersGraphData, callPerspective, links]);
 
+  /** Sends a question to the AI, with the source of the selected node. */
   const sendChatMessage = async (msg) => {
     if (!msg.trim() || chatLoading) return;
 
     const context = buildChatContext();
     setChatContextNode(selected);
 
-    // Lazy-fetch source code at send-time so the AI always sees the actual
-    // implementation. We intentionally skip file nodes (too large / no single
-    // body to extract) and skip if code was somehow already populated.
+    // Whole files are left out: they are too large for the model
     if (selected && selected.type !== 'file' && !context.code) {
       try {
         const isGithub = isGithubRepositoryUrl(repoPath);
@@ -542,7 +552,7 @@ export default function App() {
         const data = await res.json();
         if (data.code) context.code = data.code;
       } catch (e) {
-        // Non-fatal — chat continues without code context
+        // The question still makes sense without the source
         console.warn('sendChatMessage: could not fetch source for', selected.id, e);
       }
     }
@@ -550,73 +560,123 @@ export default function App() {
     const newMessages = [...chatMessages, { role: 'user', content: msg }];
     setChatMessages(newMessages);
     setChatInput('');
+    await requestAnswer(newMessages, context);
+  };
+
+  /** Streams the answer to the last message into the chat. */
+  const requestAnswer = async (messages, context) => {
+    setOllamaNotice(null);
     setChatLoading(true);
+    let answer = '';
+    const showAnswer = (content) => setChatMessages([...messages, { role: 'assistant', content }]);
 
     try {
       const res = await fetch(`${API}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: newMessages,
-          context
-        })
+        body: JSON.stringify({ messages, context })
       });
-
       if (!res.ok) throw new Error(`Server returned ${res.status}`);
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
-      let assistantMsg = '';
-
-      setChatMessages(prev => [...prev, { role: 'assistant', content: '' }]);
-
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop();
-
         for (const line of lines) {
           if (!line.startsWith('data: ')) continue;
-          try {
-            const evt = JSON.parse(line.slice(6));
-            if (evt.error) throw new Error(evt.error);
-            if (evt.content) {
-              assistantMsg += evt.content;
-              // Spread a new object to avoid mutating the existing message in-place
-              setChatMessages(prev => {
-                const updated = [...prev];
-                updated[updated.length - 1] = {
-                  ...updated[updated.length - 1],
-                  content: assistantMsg
-                };
-                return updated;
-              });
-            }
-          } catch (e) {
-            console.error('SSE Error:', e);
+          const evt = JSON.parse(line.slice(6));
+          if (evt.error) throw new Error(evt.error);
+          if (evt.content) {
+            answer += evt.content;
+            showAnswer(answer);
           }
         }
       }
     } catch (e) {
-      setChatMessages(prev => [...prev, { role: 'assistant', content: `**Error:** ${e.message}` }]);
+      if (e.message.includes(OLLAMA_OFFLINE)) {
+        setOllamaNotice({ status: await whyOllamaIsOffline(), pending: { messages, context } });
+      } else if (/model .*not found/i.test(e.message)) {
+        setOllamaNotice({ status: 'no-model', pending: null });
+      } else {
+        showAnswer(`${answer}${answer && '\n\n'}**Error:** ${e.message}`);
+      }
     } finally {
       setChatLoading(false);
     }
   };
 
-  // Consolidated keyboard handler
+  /** Why there is no answer from Ollama: 'unreachable', 'stopped' or 'missing'. */
+  const whyOllamaIsOffline = async () => {
+    // A server on another computer cannot be started or checked from here
+    if (!/\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/.test(config.ollamaHost || '//localhost')) return 'unreachable';
+    return (await checkOllamaInstalled()) ? 'stopped' : 'missing';
+  };
+
+  const isOllamaRunning = async () => {
+    try {
+      return (await (await fetch(`${API}/ollama-status`)).json()).running;
+    } catch {
+      return false;
+    }
+  };
+
+  // Say what is wrong as soon as the assistant is opened, not after a question
+  useEffect(() => {
+    if (!dockOpen || dockTab !== 'chat') return;
+    let closed = false;
+    (async () => {
+      const running = await isOllamaRunning();
+      const status = running ? null : await whyOllamaIsOffline();
+      if (closed) return;
+      setOllamaNotice(prev => {
+        if (prev?.status === 'starting') return prev;
+        return status && { status, pending: prev?.pending ?? null };
+      });
+    })();
+    return () => { closed = true; };
+  }, [dockOpen, dockTab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Starts Ollama from the chat, then answers the question that needed it. */
+  const startOllamaFromChat = async () => {
+    const pending = ollamaNotice?.pending;
+    setOllamaNotice({ status: 'starting', pending });
+    try {
+      await invoke("run_ollama_serve");
+      for (let tries = 0; tries < 30 && !(await isOllamaRunning()); tries++) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+    } catch (e) {
+      console.error('Failed to start Ollama:', e);
+    }
+    if (!(await isOllamaRunning())) {
+      setOllamaNotice({ status: 'failed', pending });
+      return;
+    }
+    // The side panel gave up on its analysis for the same reason
+    if (selected && details.includes('OLLAMA_OFFLINE')) inspectNode(selected);
+    if (pending) await requestAnswer(pending.messages, pending.context);
+    else setOllamaNotice({ status: 'ready', pending: null });
+  };
+
+  // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e) => {
-      // Don't trigger shortcuts when typing in input fields
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
+        if (e.key === 'Escape') e.target.blur();
+        return;
+      }
+      if (dialog) {
+        if (e.key === 'Escape') setDialog(null);
+        return;
+      }
 
       const key = e.key.toLowerCase();
 
-      // --- Meta/Ctrl Shortcuts ---
       if (e.ctrlKey || e.metaKey) {
         if (key === 'b') {
           e.preventDefault();
@@ -630,18 +690,16 @@ export default function App() {
         }
         if (key === '1') {
           e.preventDefault();
-          if (selected) openSource(selected);
+          toggleSource();
           return;
         }
         if (key === '2') {
           e.preventDefault();
-          setDockTab('chat');
-          setDockOpen(true);
+          toggleChat();
           return;
         }
       }
 
-      // --- Regular Shortcuts ---
       if (key === keybinds.forward) {
         setCallPerspective('forward');
       } else if (key === keybinds.reverse) {
@@ -652,30 +710,25 @@ export default function App() {
           cycleMode: prev.cycleMode === 'collapse' ? 'show' : 'collapse'
         }));
       } else if (key === keybinds.export) {
-        setShowExportMenu(prev => !prev);
-        setShowModeMenu(false);
-        setShowSettingsMenu(false);
+        if (nodes.length > 0) setOpenMenu(menu => menu === 'export' ? null : 'export');
       } else if (key === 'escape') {
-        // Escape priority:
-        // 1. Legacy Menus
-        if (showModeMenu || showExportMenu || showSettingsMenu) {
-          setShowModeMenu(false);
-          setShowExportMenu(false);
-          setShowSettingsMenu(false);
+        // Closes one thing at a time, starting with the topmost
+        if (openMenu) {
+          setOpenMenu(null);
           return;
         }
         
-        // 2. Bottom Dock
         if (dockOpen) {
           setDockOpen(false);
           return;
         }
 
-        // 3. Callers View
         if (view === 'callers') {
           const targetNode = inspectorNode || selected;
           setView('map');
           setInspectorNode(null);
+          setCallersGraphData(null);
+          setCallersSourceFile(null);
           if (targetNode) {
             const targetId = targetNode.id;
             const targetName = targetNode.name || targetNode.label;
@@ -683,7 +736,7 @@ export default function App() {
               let mainNode = nodes.find(n => n.id === targetId);
               if (!mainNode && targetName) {
                 mainNode = nodes.find(
-                  n => n.label === targetName && (n.type === 'function' || n.type === 'class')
+                  n => n.label === targetName && isCallable(n)
                 );
               }
               if (mainNode) {
@@ -695,21 +748,15 @@ export default function App() {
           return;
         }
         
-        // 4. Map View (Inspector -> Selection -> Parent Navigation)
-        if (view === 'map') {
+        if (view === 'map' && selected) {
           if (!inspectorCollapsed) {
             setInspectorCollapsed(true);
-          } else if (selected) {
-            if (['function', 'class', 'interface', 'struct'].includes(selected.type)) {
-              const parts = selected.id?.split(':');
-              if (parts && parts.length >= 2) {
-                const filePath = parts[1];
-                const parentFile = nodes.find(n => n.type === 'file' && n.id?.includes(filePath));
-                if (parentFile) {
-                  setSelected(parentFile);
-                  return;
-                }
-              }
+          } else {
+            // Step out one level: method -> class -> file -> overview
+            const parent = isSymbol(selected) && nodes.find(n => n.id === selected.parent);
+            if (parent) {
+              setSelected(parent);
+              return;
             }
             setSelected(null);
           }
@@ -720,13 +767,10 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     keybinds, view, selected, inspectorNode, nodes, 
-    showModeMenu, showExportMenu, showSettingsMenu,
-    dockOpen, inspectorCollapsed, openSource, dockHeight
+    openMenu, dialog, dockOpen, inspectorCollapsed, toggleSource, toggleChat
   ]);
 
-  /**
-   * Updates global configuration on the backend.
-   */
+  /** Sends the settings to the backend, which keeps them until Loom closes. */
   const updateBackendConfig = async (newConfig) => {
     try {
       await fetch(`${API}/update-config`, {
@@ -737,9 +781,7 @@ export default function App() {
     } catch (e) { console.error("Config sync failed", e); }
   };
 
-  /**
-   * Attempts to start the Ollama service via Tauri invoke.
-   */
+  /** Starts Ollama from the settings. */
   const startOllama = async () => {
     try {
       await invoke("run_ollama_serve");
@@ -747,11 +789,7 @@ export default function App() {
     } catch (e) { alert("Failed to start Ollama: " + e); }
   };
 
-  // ── Resize callbacks ──────────────────────────────────────────────────────
-  // Both follow the same pattern: capture startX + startWidth at mousedown,
-  // then compute delta on mousemove. Avoids stale closure issues because
-  // startWidth is captured once (not read from state on every frame).
-
+  /** Resizes the sidebar while its edge is dragged. */
   const startLeftResize = useCallback((e) => {
     e.preventDefault();
     const startX     = e.clientX;
@@ -772,11 +810,11 @@ export default function App() {
     document.addEventListener('mouseup',   onUp);
   }, [leftWidth]);
 
+  /** Resizes the inspector while its edge is dragged: left makes it wider. */
   const startRightResize = useCallback((e) => {
     e.preventDefault();
     const startX     = e.clientX;
     const startWidth = rightWidth;
-    // Moving cursor LEFT increases the right panel's width
     const onMove = (ev) => {
       const next = Math.max(240, Math.min(640, startWidth + startX - ev.clientX));
       setRightWidth(next);
@@ -793,147 +831,7 @@ export default function App() {
     document.addEventListener('mouseup',   onUp);
   }, [rightWidth]);
 
-  const handleClearAll = async () => {
-    setLoading(true);
-    try {
-      await fetch(`${API}/clear-cache`, { method: "POST" });
-      setNodes([]);
-      setLinks([]);
-      setRepoPath("");
-      setSelected(null);
-      setDetails("");
-      alert("Canvas and Cache cleared.");
-    } catch (e) {
-      alert("Clear failed: " + e.message);
-    }
-    setLoading(false);
-  };
-
-  /**
-   * Initiates a repository scan.
-   * - GitHub URLs: existing fetch → JSON (streaming doesn't help clone waits)
-   * - Local paths: SSE streaming via EventSource → nodes appear as parsed
-   */
-  const handleScan = async () => {
-    if (!repoPath) return alert("Enter a path or GitHub URL.");
-    setLoading(true);
-    setSelected(null);
-    setSelectedNodes(new Set());
-    setDetails("");
-    setGitStatus({});
-    setIsGitRepo(false);
-    setNodes([]);
-    setLinks([]);
-    streamBufferRef.current = { nodes: [], links: [] };
-    setScanProgress({ files: 0, total: 0, phase: 'Scanning...' });
-
-    const isGithub = isGithubRepositoryUrl(repoPath);
-
-    if (isGithub) {
-      // GitHub: keep existing blocking fetch (must wait for clone anyway)
-      try {
-        const endpoint = `${API}/map-github?repo_url=${encodeURIComponent(repoPath.trim())}`;
-        const res = await fetch(endpoint);
-        const data = await res.json();
-        if (data.error) throw new Error(data.error);
-        setNodes(data.nodes || []);
-        setLinks(data.links || []);
-      } catch (e) { alert("Error: " + e.message); }
-      setScanProgress({ files: 0, total: 0, phase: '' });
-      setLoading(false);
-      return;
-    }
-
-    // Local path: stream via SSE
-    const url = `${API}/map-repo-stream?path=${encodeURIComponent(repoPath.replace(/\\/g, "/"))}`;
-    const es = new EventSource(url);
-    const seenNodeIds = new Set();
-
-    es.onmessage = (evt) => {
-      let msg;
-      try { msg = JSON.parse(evt.data); } catch { return; }
-
-      switch (msg.type) {
-        case 'meta':
-          setScanProgress(p => ({ ...p, total: msg.totalFiles, phase: 'Parsing files' }));
-          break;
-
-        case 'status':
-          setScanProgress(p => ({ ...p, phase: msg.message }));
-          break;
-
-        case 'nodes': {
-          const fresh = (msg.nodes || []).filter(n => !seenNodeIds.has(n.id));
-          fresh.forEach(n => seenNodeIds.add(n.id));
-          streamBufferRef.current.nodes.push(...fresh);
-          streamBufferRef.current.links.push(...(msg.links || []));
-          if (msg.progress !== undefined)
-            setScanProgress(p => ({ ...p, files: msg.progress }));
-          break;
-        }
-
-        case 'links':
-          streamBufferRef.current.links.push(...(msg.links || []));
-          break;
-
-        case 'done': {
-          // Final flush — drain whatever is left in the buffer
-          const { nodes: bn, links: bl } = streamBufferRef.current;
-          streamBufferRef.current = { nodes: [], links: [] };
-          if (bn.length > 0 || bl.length > 0) {
-            setNodes(prev => {
-              const existing = new Set(prev.map(n => n.id));
-              return [...prev, ...bn.filter(n => !existing.has(n.id))];
-            });
-            setLinks(prev => [...prev, ...bl]);
-          }
-          es.close();
-          setLoading(false);
-          setScanProgress({ files: 0, total: 0, phase: '' });
-          fetchGitStatus(repoPath.replace(/\\/g, "/"));
-          break;
-        }
-
-        case 'error':
-          es.close();
-          setLoading(false);
-          setScanProgress({ files: 0, total: 0, phase: '' });
-          alert("Scan error: " + msg.message);
-          break;
-
-        default: break;
-      }
-    };
-
-    es.onerror = () => {
-      es.close();
-      setLoading(false);
-      setScanProgress({ files: 0, total: 0, phase: '' });
-      alert("Streaming connection lost. Check the backend is running.");
-    };
-  };
-
-  /**
-   * Fetches Git working-tree status and maps to graph nodes.
-   */
-  const fetchGitStatus = async (path) => {
-    try {
-      const res = await fetch(`${API}/git-status`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repo_path: path })
-      });
-      const data = await res.json();
-      setIsGitRepo(data.is_git_repo || false);
-      setGitStatus(data.status || {});
-    } catch (e) {
-      console.error("Git status fetch failed:", e);
-    }
-  };
-
-  /**
-   * Browser fallback for file download (when not running in Tauri)
-   */
+  /** Saves a file as a download, when Loom runs in a browser. */
   const downloadFallback = (filename, content, mimeType = 'text/plain') => {
     const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
@@ -946,16 +844,13 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  /**
-   * Exports graph to JSON file - works for main graph or callers graph
-   */
+  /** Saves the visible call graph, or else the main graph or its selected nodes. */
   const exportJSON = async () => {
     try {
       let exportData;
       let filename;
 
       if (view === 'callers' && callersGraphData) {
-        // Export callers graph directly (already in correct format)
         exportData = {
           schema_version: "1.0",
           meta: {
@@ -976,7 +871,6 @@ export default function App() {
         };
         filename = `${callPerspective}_callgraph_export.json`;
       } else {
-        // Export main graph via backend
         const nodeIds = selectedNodes.size > 0 ? Array.from(selectedNodes) : [];
         const res = await fetch(`${API}/export-graph`, {
           method: "POST",
@@ -990,7 +884,6 @@ export default function App() {
 
       const content = JSON.stringify(exportData, null, 2);
 
-      // Try Tauri save dialog, fallback to browser download
       try {
         const filePath = await save({
           filters: [{ name: "JSON", extensions: ["json"] }],
@@ -1005,26 +898,21 @@ export default function App() {
     } catch (e) {
       alert("Export failed: " + e.message);
     }
-    setShowExportMenu(false);
   };
 
-  /**
-   * Exports graph to SVG - works for main graph or callers graph
-   */
+  /** Like exportJSON(), but as a flat drawing. */
   const exportSVG = async () => {
     try {
       let targetNodes, targetLinks, positions;
 
-      // Spacing multipliers for better readability on large graphs
-      const HORIZONTAL_SPACING = 400;  // Ample space between siblings
-      const VERTICAL_SPACING = 250;    // Ample space between depth levels
+      const HORIZONTAL_SPACING = 400;
+      const VERTICAL_SPACING = 250;
 
       if (view === 'callers' && callersGraphData && filteredGraph) {
-        // Use callers graph data with hierarchical layout
+        // One row for each depth, centered
         targetNodes = filteredGraph.nodes;
         targetLinks = filteredGraph.edges.map(e => ({ source: e.caller, target: e.callee, type: 'call' }));
 
-        // Generate hierarchical 2D positions with more spacing
         positions = {};
         const nodesByDepth = {};
         targetNodes.forEach(n => {
@@ -1033,7 +921,6 @@ export default function App() {
           nodesByDepth[depth].push(n);
         });
 
-        // Center nodes at each depth level
         Object.entries(nodesByDepth).forEach(([depth, nodes]) => {
           const totalWidth = (nodes.length - 1) * HORIZONTAL_SPACING;
           const startX = -totalWidth / 2;
@@ -1042,24 +929,23 @@ export default function App() {
           });
         });
       } else {
-        // Use main graph with scaled positions
         targetNodes = selectedNodes.size > 0
           ? filteredNodes.filter(n => selectedNodes.has(n.id))
           : filteredNodes;
         targetLinks = filteredLinks.filter(l =>
           targetNodes.some(n => n.id === l.source) && targetNodes.some(n => n.id === l.target)
         );
-        // Scale up main graph positions for better SVG layout
         positions = {};
         Object.entries(layoutPositions).forEach(([id, pos]) => {
           if (pos) {
-            positions[id] = [pos[0] * 5, pos[1] * 5]; // 5x scale for large graphs
+            // Members lie flat around their parent; files are on a sphere
+            positions[id] = [pos[0] * 5, (selected ? pos[2] : pos[1]) * 5];
           }
         });
       }
 
-      // Simple force-based separation to prevent overlaps
-      const MIN_DISTANCE = 80; // Minimum distance between node centers
+      // Push overlapping nodes apart, until none are left or it takes too long
+      const MIN_DISTANCE = 80;
       const ITERATIONS = 50;
       const nodeIds = Object.keys(positions);
 
@@ -1078,7 +964,6 @@ export default function App() {
             const dist = Math.sqrt(dx * dx + dy * dy);
 
             if (dist < MIN_DISTANCE && dist > 0) {
-              // Push nodes apart
               const overlap = (MIN_DISTANCE - dist) / 2;
               const nx = dx / dist;
               const ny = dy / dist;
@@ -1090,10 +975,9 @@ export default function App() {
             }
           }
         }
-        if (!moved) break; // Converged
+        if (!moved) break;
       }
 
-      // Calculate bounds
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       targetNodes.forEach(n => {
         const pos = positions[n.id];
@@ -1105,8 +989,8 @@ export default function App() {
         }
       });
 
-      const padding = 200;  // Extra room for labels and edge of viewport
-      const topPadding = 80; // Extra space at top for labels above nodes
+      const padding = 200;
+      const topPadding = 80; // labels are above their node
       const width = Math.max(maxX - minX + padding * 2, 800);
       const height = Math.max(maxY - minY + padding * 2 + topPadding, 600);
       const offsetX = -minX + padding;
@@ -1132,7 +1016,6 @@ export default function App() {
   <rect width="100%" height="100%" fill="#0a0a0b"/>
 `;
 
-      // Draw edges with arrows
       targetLinks.forEach(l => {
         const from = positions[l.source];
         const to = positions[l.target];
@@ -1142,7 +1025,7 @@ export default function App() {
           const x2 = to[0] + offsetX;
           const y2 = to[1] + offsetY;
 
-          // Calculate arrow endpoint (stop before the node radius)
+          // Stop at the edge of the node, so that the arrow stays visible
           const dx = x2 - x1;
           const dy = y2 - y1;
           const len = Math.sqrt(dx * dx + dy * dy);
@@ -1159,7 +1042,6 @@ export default function App() {
         }
       });
 
-      // Draw nodes (larger for visibility)
       targetNodes.forEach(n => {
         const pos = positions[n.id];
         if (!pos) return;
@@ -1168,12 +1050,11 @@ export default function App() {
         const r = n.type === "root" ? 20 : n.type === "file" ? 15 : 12;
         const color = view === 'callers' ? '#a3ff5c' : (getNodeColor ? getNodeColor(n) : '#a3ff5c');
 
-        // Add subtle glow effect
         svgContent += `  <circle cx="${x}" cy="${y}" r="${r + 3}" fill="${color}" opacity="0.2"/>
 `;
         svgContent += `  <circle cx="${x}" cy="${y}" r="${r}" fill="${color}" class="node"/>
 `;
-        svgContent += `  <text class="label" x="${x}" y="${y - r - 8}" text-anchor="middle">${n.name || n.label}</text>
+        svgContent += `  <text class="label" x="${x}" y="${y - r - 8}" text-anchor="middle">${escapeXml(n.name || n.label)}</text>
 `;
       });
 
@@ -1195,16 +1076,12 @@ export default function App() {
     } catch (e) {
       alert("SVG export failed: " + e.message);
     }
-    setShowExportMenu(false);
   };
 
-  /**
-   * Handles node click with shift key for multi-select.
-   */
+  /** Selects a node, or with Shift adds it to the nodes to export. */
   const handleNodeClick = (e, node) => {
     e.stopPropagation();
     if (e.shiftKey) {
-      // Toggle node in multi-selection
       setSelectedNodes(prev => {
         const next = new Set(prev);
         if (next.has(node.id)) {
@@ -1215,36 +1092,28 @@ export default function App() {
         return next;
       });
     } else {
-      // Normal click - inspect and clear multi-selection
       setSelectedNodes(new Set());
       inspectNode(node);
     }
   };
 
   /**
-   * Selects a node and streams AI analysis details token-by-token.
-   * Uses the SSE streaming endpoint so the user sees the response being
-   * written in real time instead of waiting for the full generation.
+   * Selects a node and has the AI explain it, showing the text as it is written.
+   * Files are only selected: they are too large for the model.
    */
   const inspectNode = async (node) => {
-    // Cancel any in-flight stream from a previous selection
     if (abortRef.current) {
       abortRef.current.abort();
     }
     const controller = new AbortController();
     abortRef.current = controller;
 
-    // Set selected immediately so the inspector renders without waiting
-    // for a network fetch. /node-source is only called by openSource() on
-    // explicit user action (Ctrl+1 / View Source). Do NOT pre-fetch here.
     setSelected(node);
 
-    // File nodes don't get AI analysis — too large for context, use AI Chat.
     if (node.type === "file") {
       setDetails("SYSTEM: FILE NODE SELECTED.\n\nPress Ctrl+1 to view source, or Ctrl+2 to ask the AI Assistant about this file.");
       return;
     }
-    // Note: file nodes exit early above.
 
     const isGithub = isGithubRepositoryUrl(repoPath);
     const filePath = isGithub
@@ -1252,7 +1121,7 @@ export default function App() {
       : repoPath.replace(/\\/g, "/") + "/" + (node.id.split(':')[1] || node.label);
 
     setDetails("SCANNING...\n");
-    if (["function", "class", "interface", "struct"].includes(node.type)) {
+    if (isSymbol(node)) {
       try {
         const res = await fetch(`${API}/get-details`, {
           method: "POST",
@@ -1272,30 +1141,29 @@ export default function App() {
           return;
         }
 
-        // Consume the SSE stream — each event has {content}, {error}, or {done}
+        // Every event holds `content`, `error` or `done`
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let accumulated = "";
         let buffer = "";
 
-        setDetails(""); // clear placeholder as first tokens arrive
+        setDetails("");
 
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
-          // Stop processing if this stream was superseded
           if (controller.signal.aborted) break;
 
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
-          buffer = lines.pop(); // keep incomplete last line for next iteration
+          buffer = lines.pop(); // the last line may be incomplete
 
           for (const line of lines) {
             if (!line.startsWith("data: ")) continue;
             try {
               const evt = JSON.parse(line.slice(6));
               if (evt.error) {
-                setDetails(evt.error.includes("Ollama is not running")
+                setDetails(evt.error.includes(OLLAMA_OFFLINE)
                   ? "SYSTEM ERROR: OLLAMA_OFFLINE\n\nPlease ensure Ollama is running on your system."
                   : "SCAN FAILED: " + evt.error
                 );
@@ -1309,27 +1177,25 @@ export default function App() {
           }
         }
       } catch (e) {
-        if (e.name === 'AbortError') return; // Silently drop cancelled requests
+        if (e.name === 'AbortError') return; // another node was selected
         setDetails("SCAN FAILED: " + (e.message || e));
       }
     }
   };
 
   /**
-   * Fetches the reverse OR forward call graph for a specific node.
-   * Updates the `callersGraphData` state for the specialized visualization.
+   * Opens the call graph of a function: what calls it ('reverse') or what it
+   * calls ('forward'), up to `depth` calls away.
    */
   const fetchCallersGraph = async (node, perspective = callPerspective, depth = null) => {
     if (!node) return;
     setCallersLoading(true);
     setCallersSourceFile(node.fileId);
 
-    // If explicit depth provided, use it. Otherwise default to 2 (Rule 1).
     const targetDepth = depth || 2;
     setCallersDepth(targetDepth);
     setInspectorNode(node);
 
-    // Clear previous graph immediately to show loading state
     setCallersGraphData(null);
     setExpandedSCCs(new Set());
 
@@ -1351,7 +1217,9 @@ export default function App() {
         alert("Error fetching graph: " + data.error);
       } else {
         setCallersGraphData(data);
-        setView("callers"); // Switch to callers view on success
+        // The returned node also has its file, depth and source
+        setInspectorNode(data.nodes.find(n => n.id === node.id) || node);
+        setView("callers");
       }
     } catch (e) {
       alert("Failed to fetch graph: " + e.message);
@@ -1359,10 +1227,9 @@ export default function App() {
     setCallersLoading(false);
   };
 
-  // Reset callers graph when context changes
+  // Close the call graph when a node in another file is selected
   useEffect(() => {
     if (callersGraphData && callersSourceFile) {
-      // Check if we switched files
       const currentFile = selected?.id?.split(':')[1];
       if (currentFile && currentFile !== callersSourceFile) {
         setCallersGraphData(null);
@@ -1372,180 +1239,58 @@ export default function App() {
     }
   }, [selected, callersGraphData, callersSourceFile]);
 
-  // Auto-refresh call graph when the user switches Forward ↔ Reverse while in callers view
+  // Load the other direction when it is switched in an open call graph
   useEffect(() => {
     if (view === 'callers' && inspectorNode) {
       fetchCallersGraph(inspectorNode, callPerspective);
     }
   }, [callPerspective]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Escape key: exit call graph view and return to main map
-  useEffect(() => {
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && view === 'callers') {
-        const currentSelected = selected;
-        setView('map');
-        setCallersGraphData(null);
-        setCallersSourceFile(null);
-        if (currentSelected) {
-          setSelected(null);
-          setTimeout(() => setSelected(currentSelected), 100);
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [view, selected]); // eslint-disable-line react-hooks/exhaustive-deps
-
-
-
-  const layout = useMemo(() => {
-    const pos = {};
-    const files = nodes.filter(n => n.type === "file");
-    const phi = Math.PI * (3 - Math.sqrt(5));
-
-    const baseRadius = 90;
-    const scaleFactor = Math.max(1, Math.sqrt(files.length / 50));
-    const radius = baseRadius * scaleFactor;
-
-    nodes.forEach((n) => {
-      if (n.type === "root") pos[n.id] = [0, 0, 0];
-      else if (n.type === "file") {
-        const idx = files.indexOf(n);
-        const y = 1 - (idx / (files.length - 1 || 1)) * 2;
-        const radiusAtY = Math.sqrt(1 - y * y);
-        const theta = phi * idx;
-        pos[n.id] = [Math.cos(theta) * radiusAtY * radius, y * radius, Math.sin(theta) * radiusAtY * radius];
-      } else {
-        const parentLink = links.find(l => l.target === n.id && l.type !== "call");
-        const pPos = pos[parentLink?.source] || [0, 0, 0];
-        const siblings = links.filter(l => l.source === parentLink?.source && l.type !== "call");
-        const sIdx = siblings.findIndex(l => l.target === n.id);
-        const baseRingRadius = 25;
-        const ringRadius = (baseRingRadius + (siblings.length * 0.2)) * scaleFactor;
-        const localAngle = (sIdx / (siblings.length || 1)) * Math.PI * 2;
-        pos[n.id] = [pPos[0] + Math.cos(localAngle) * ringRadius, pPos[1], pPos[2] + Math.sin(localAngle) * ringRadius];
-      }
-    });
-    return { positions: pos, sphereRadius: radius };
-  }, [nodes, links]);
-
-  const filteredNodes = useMemo(() => {
-    const getExt = (node) => (node?.type === "file" ? node.label.split('.').pop().toLowerCase() : node?.id.split(':')[1]?.split('.').pop().toLowerCase() || "");
-    const baseNodes = nodes.filter(n =>
-      !hiddenLangs.has(getExt(n)) &&
-      !hiddenTypes.has(n.type) &&
-      n.label.toLowerCase().includes(search.toLowerCase())
-    );
-
-    if (!selected) {
-      return baseNodes.filter(n => n.type === "file" || n.type === "root");
-    }
-
-    const childIds = new Set(links.filter(l => l.source === selected.id).map(l => l.target));
-    return baseNodes.filter(n => n.id === selected.id || childIds.has(n.id));
-  }, [nodes, selected, links, hiddenLangs, hiddenTypes, search]);
-
-  const layoutPositions = layout.positions || {};
-  const sphereRadius = layout.sphereRadius || 90;
-
-  const filteredLinks = useMemo(() => {
-    const visibleIds = new Set(filteredNodes.map(n => n.id));
-    return links.filter(l => visibleIds.has(l.source) && visibleIds.has(l.target));
-  }, [links, filteredNodes]);
-
-  // ---------------------------------------------------------------------------
-  // Colour palettes — must stay in sync with LANG_COLOURS / TYPE_COLOURS
-  // in Sidebar.js. This is the single rendering source for the 3D graph.
-  // ---------------------------------------------------------------------------
-  const langMap = {
-    // ── Web / JS ecosystem ────────────────────────────────────────────────
-    py:    { label: 'PYTHON',      color: '#c2c2c2' },
-    js:    { label: 'JS',          color: '#f7df1e' },
-    jsx:   { label: 'REACT',       color: '#61dafb' },
-    ts:    { label: 'TS',          color: '#007acc' },
-    tsx:   { label: 'TS-REACT',    color: '#3178c6' },
-    // ── Systems languages ─────────────────────────────────────────────────
-    c:     { label: 'C',           color: '#a8b9cc' },
-    h:     { label: 'C HEADER',    color: '#a8b9cc' },
-    cpp:   { label: 'C++',         color: '#f34b7d' },
-    hpp:   { label: 'C++ HEADER',  color: '#f34b7d' },
-    java:  { label: 'JAVA',        color: '#b07219' },
-    cs:    { label: 'C#',          color: '#178600' },
-    rs:    { label: 'RUST',        color: '#dea584' },
-    go:    { label: 'GO',          color: '#00ADD8' },
-    // ── JVM / FP ──────────────────────────────────────────────────────────
-    scala: { label: 'SCALA',       color: '#DC322F' },
-    kt:    { label: 'KOTLIN',      color: '#7F52FF' },
-    kts:   { label: 'KOTLIN SCR',  color: '#7F52FF' },
-    // ── Scripting ─────────────────────────────────────────────────────────
-    rb:    { label: 'RUBY',        color: '#CC342D' },
-    php:   { label: 'PHP',         color: '#777BB4' },
-    lua:   { label: 'LUA',         color: '#2C7EDE' },
-    pl:    { label: 'PERL',        color: '#0298C3' },
-    pm:    { label: 'PERL MOD',    color: '#0298C3' },
-    r:     { label: 'R',           color: '#276DC3' },
-    sh:    { label: 'SHELL',       color: '#89E051' },
-    bash:  { label: 'BASH',        color: '#89E051' },
-    // ── Mobile / modern ───────────────────────────────────────────────────
-    swift: { label: 'SWIFT',       color: '#F05138' },
-    dart:  { label: 'DART',        color: '#00B4AB' },
-    // ── Functional / emerging ─────────────────────────────────────────────
-    ex:    { label: 'ELIXIR',      color: '#6E4A7E' },
-    exs:   { label: 'ELIXIR SCR',  color: '#6E4A7E' },
-    zig:   { label: 'ZIG',         color: '#F7A41D' },
-    // ── Notebooks ─────────────────────────────────────────────────────────
-    ipynb: { label: 'JUPYTER',     color: '#F37726' },
-  };
-
-  const typeMap = {
-    function:  { label: 'FUNCTIONS', color: '#DCDCAA' },  // VSCode golden yellow
-    class:     { label: 'CLASSES',   color: '#4EC9B0' },  // VSCode teal
-    interface: { label: 'CONTRACTS', color: '#C792EA' },  // soft purple
-    struct:    { label: 'STRUCTS',   color: '#56B6C2' },  // steel cyan
-    module:    { label: 'MODULES',   color: '#E5C07B' },  // warm amber
-  };
-
-  const presentLanguages = useMemo(() => {
-    const exts = new Set();
-    nodes.forEach(n => n.type === "file" && exts.add(n.label.split('.').pop().toLowerCase()));
-    return Array.from(exts);
-  }, [nodes]);
+  const layout = useMemo(() => createLayout(nodes, hiddenTypes, hiddenLangs), [nodes, hiddenTypes, hiddenLangs]);
+  // Without relationships, nodes that are only there because they are called go too
+  const graphView = useMemo(
+    () => layout.view(selected, showRelationships ? links : []),
+    [layout, selected, links, showRelationships]
+  );
+  const { nodes: filteredNodes, links: filteredLinks, positions: layoutPositions } = graphView;
+  const { sphereRadius } = layout;
+  // Larger groups are seen from further away, so their labels grow with them
+  const labelScale = Math.min(Math.max(graphView.reach / 20, 1), 1.4);
+  const callGraphLayout = useMemo(() => layoutCallGraph(filteredGraph?.nodes || []), [filteredGraph]);
+  // Graphs share their space with the side panels, so nothing hides behind them
+  const inspectorWidth = !selected ? 0 : inspectorCollapsed ? 28 : rightWidth;
+  const callGraphWidth = inspectorNode ? `(100% - ${CALL_PANEL_WIDTH})` : '100%';
 
   const getNodeColor = (node) => {
     if (selected?.id === node.id) return "#00ff88";
     if (node.type === "root") return "#ff0000";
     if (node.type === "file") {
-      const ext = node.label.split('.').pop().toLowerCase();
-      return langMap[ext]?.color || "#ffffff";
+      return LANGUAGES[extensionOf(node.label)]?.color || "#ffffff";
     }
-    return typeMap[node.type]?.color || "#888888";
+    return NODE_TYPES[node.type]?.color || "#888888";
   };
 
-  // --- Startup Gates ---
-  // Stable callbacks so installer useEffects don't re-fire on every App render
+  // Stable, or the installers would run their checks on every render
   const handleGitReady = useCallback(() => setGitReady(true), []);
   const handleOllamaReady = useCallback(() => setOllamaReady(true), []);
 
-  // --- Persistence: load last workspace on mount ---
+  // Reopen the last repository
   useEffect(() => {
     const last = localStorage.getItem(LAST_WORKSPACE_KEY);
     if (last) {
       setRepoPath(last);
-      // Trigger auto-scan after a short delay so the app is fully mounted
       setTimeout(() => triggerScan(last), 300);
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // triggerScan: reusable scan logic (used by persistence, WelcomeScreen, etc.)
+  /** Opens a repository, given as a folder or a GitHub address, and remembers it. */
   const triggerScan = useCallback(async (path) => {
     if (!path) return;
+    const scanId = ++scanIdRef.current;
     setLoading(true);
     setSelected(null);
     setSelectedNodes(new Set());
     setDetails('');
-    setGitStatus({});
-    setIsGitRepo(false);
     setView('map');
     const cleanPath = path.replace(/\\/g, '/');
     let endpoint = `${API}/map-repo?path=${encodeURIComponent(cleanPath)}`;
@@ -1553,24 +1298,24 @@ export default function App() {
       endpoint = `${API}/map-github?repo_url=${encodeURIComponent(path.trim())}`;
     }
     try {
+      await backendReady();
       const res = await fetch(endpoint);
       const data = await res.json();
+      if (scanId !== scanIdRef.current) return;
       if (data.error) throw new Error(data.error);
-      setNodes(data.nodes || []);
+      setNodes(uniqueNodes(data.nodes || []));
       setLinks(data.links || []);
-      // Persist
       setRepoPath(path);
       localStorage.setItem(LAST_WORKSPACE_KEY, path);
       saveRecentWorkspace(path);
-      // Git status
-      if (!isGithubRepositoryUrl(path)) {
-        fetchGitStatus(cleanPath);
-      }
-    } catch (e) { alert('Error: ' + e.message); }
+    } catch (e) {
+      if (scanId !== scanIdRef.current) return;
+      alert('Error: ' + e.message);
+    }
     setLoading(false);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Open-folder handler: launch Tauri dialog
+  /** Lets the user pick a folder, and opens it. */
   const handleOpenFolder = useCallback(async () => {
     try {
       const selected = await openDialog({ directory: true, multiple: false, title: 'Open Repository Folder' });
@@ -1580,12 +1325,14 @@ export default function App() {
     } catch (e) { console.error('Folder dialog failed:', e); }
   }, [triggerScan]);
 
-  // Close workspace
+  /** Closes the repository. The backend forgets its graph and deletes any clone. */
   const handleCloseWorkspace = useCallback(async () => {
+    const scanId = ++scanIdRef.current;
     setLoading(true);
     try {
-      await fetch(`${API}/clear-cache`, { method: 'POST' });
+      await fetch(`${API}/close-workspace`, { method: 'POST' });
     } catch { }
+    if (scanId !== scanIdRef.current) return;
     setNodes([]);
     setLinks([]);
     setRepoPath('');
@@ -1596,12 +1343,10 @@ export default function App() {
     setLoading(false);
   }, []);
 
-  // 1. Git check (silent install if missing)
   if (!gitReady) {
     return <GitInstaller onReady={handleGitReady} />;
   }
 
-  // 2. Ollama check (requires user consent)
   if (!ollamaReady) {
     return <OllamaInstaller onReady={handleOllamaReady} />;
   }
@@ -1610,7 +1355,6 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      {/* Top VSCode-style menu bar */}
       <TopMenuBar
         hasWorkspace={hasWorkspace}
         workspaceName={workspaceName}
@@ -1622,20 +1366,18 @@ export default function App() {
         setCallPerspective={setCallPerspective}
         filterState={filterState}
         setFilterState={setFilterState}
-        gitOverlayEnabled={gitOverlayEnabled}
-        setGitOverlayEnabled={setGitOverlayEnabled}
         onExportJSON={exportJSON}
         onExportSVG={exportSVG}
-        onOpenSettings={() => setView('settings')}
-        onOpenAbout={() => setView('about')}
+        onOpenSettings={() => setDialog('settings')}
+        onOpenAbout={() => setDialog('about')}
         nodes={nodes}
         selectedNodes={selectedNodes}
         loading={loading}
+        openMenu={openMenu}
+        setOpenMenu={setOpenMenu}
       />
 
-      {/* App body: sidebar + canvas */}
       <div className="app-body">
-        {/* Left sidebar — shown whenever a workspace is loaded */}
         {hasWorkspace && (
           <div style={{ position: 'relative', display: 'flex', flexShrink: 0, height: '100%' }}>
             <Sidebar
@@ -1649,12 +1391,17 @@ export default function App() {
                   inspectNode(node);
                 }
               }}
+              hiddenLangs={hiddenLangs}
+              onHiddenLangsChange={setHiddenLangs}
+              hiddenTypes={hiddenTypes}
+              onHiddenTypesChange={setHiddenTypes}
+              showRelationships={showRelationships}
+              onShowRelationshipsChange={setShowRelationships}
               workspaceName={workspaceName}
               collapsed={sidebarCollapsed}
               onToggleCollapse={() => setSidebarCollapsed(c => !c)}
               width={sidebarCollapsed ? undefined : leftWidth}
             />
-            {/* Left resize handle — hidden when sidebar is collapsed */}
             {!sidebarCollapsed && (
               <div
                 className="resize-handle resize-handle--left"
@@ -1665,26 +1412,10 @@ export default function App() {
           </div>
         )}
 
-        {/* Main content area */}
         <div className="app-main-area">
           <div className="app-canvas-area">
-            {/* Loading bar + streaming progress label */}
           {loading && <div className="scan-loading-bar" />}
-          {loading && scanProgress.phase && (
-            <div style={{
-              position: 'absolute', top: 6, left: '50%', transform: 'translateX(-50%)',
-              fontSize: '11px', fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)',
-              background: 'var(--bg-primary)', padding: '2px 10px', borderRadius: 2,
-              border: '1px solid var(--border-default)', zIndex: 600, whiteSpace: 'nowrap',
-              pointerEvents: 'none'
-            }}>
-              {scanProgress.phase}
-              {scanProgress.total > 0 && ` — ${scanProgress.files} / ${scanProgress.total} files`}
-            </div>
-          )}
 
-
-          {/* Welcome screen — when no workspace loaded and not loading */}
           {!hasWorkspace && (
             <WelcomeScreen
               onOpenFolder={path => path ? triggerScan(path) : handleOpenFolder()}
@@ -1692,13 +1423,13 @@ export default function App() {
             />
           )}
 
-          {/* --- Overlay Modals (Settings, About) --- */}
-          {view === "settings" && (
-            <div style={styles.overlay} onClick={() => setView("map")}>
+          {/* Settings and About */}
+          {dialog === "settings" && (
+            <div style={styles.overlay} onClick={() => setDialog(null)}>
               <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
                 <div style={styles.modalHeader}>
                   <span style={styles.modalTitle}>SYSTEM CONFIGURATION</span>
-                  <button style={styles.closeBtn} onClick={() => setView("map")}>✕</button>
+                  <button style={styles.closeBtn} onClick={() => setDialog(null)}>✕</button>
                 </div>
 
                 <div style={styles.modalBody}>
@@ -1743,31 +1474,31 @@ export default function App() {
 
                   <div style={styles.formGroup}>
                     <label style={styles.label}>KEYBOARD SHORTCUTS</label>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 60px', gap: '8px', alignItems: 'center' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 60px', gap: 'var(--space-sm)', alignItems: 'center' }}>
                       <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Forward Graph</span>
                       <input
-                        style={{ ...styles.settingsInput, textAlign: 'center', padding: '4px' }}
+                        style={{ ...styles.settingsInput, textAlign: 'center', padding: 'var(--space-xs)' }}
                         value={keybinds.forward}
                         maxLength={1}
                         onChange={e => setKeybinds(prev => ({ ...prev, forward: e.target.value.toLowerCase() }))}
                       />
                       <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Reverse Graph</span>
                       <input
-                        style={{ ...styles.settingsInput, textAlign: 'center', padding: '4px' }}
+                        style={{ ...styles.settingsInput, textAlign: 'center', padding: 'var(--space-xs)' }}
                         value={keybinds.reverse}
                         maxLength={1}
                         onChange={e => setKeybinds(prev => ({ ...prev, reverse: e.target.value.toLowerCase() }))}
                       />
                       <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Toggle SCC</span>
                       <input
-                        style={{ ...styles.settingsInput, textAlign: 'center', padding: '4px' }}
+                        style={{ ...styles.settingsInput, textAlign: 'center', padding: 'var(--space-xs)' }}
                         value={keybinds.toggleSCC}
                         maxLength={1}
                         onChange={e => setKeybinds(prev => ({ ...prev, toggleSCC: e.target.value.toLowerCase() }))}
                       />
                       <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Export Menu</span>
                       <input
-                        style={{ ...styles.settingsInput, textAlign: 'center', padding: '4px' }}
+                        style={{ ...styles.settingsInput, textAlign: 'center', padding: 'var(--space-xs)' }}
                         value={keybinds.export}
                         maxLength={1}
                         onChange={e => setKeybinds(prev => ({ ...prev, export: e.target.value.toLowerCase() }))}
@@ -1777,13 +1508,14 @@ export default function App() {
 
                   <div style={styles.formGroup}>
                     <label style={styles.label}>GRAPH CACHE</label>
-                    <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '0 0 10px 0', lineHeight: 1.5 }}>
-                      Delete all cached repository graphs from disk. The next scan will re-analyse from scratch.
+                    <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '0 0 var(--space-md) 0', lineHeight: 1.5 }}>
+                      Loom keeps the graph of every project you scan in ~/.loom/graph_cache, so it reopens instantly.
+                      Purging deletes all of them. Your code is not touched, and the next scan starts from scratch.
                     </p>
                     <button
-                      id="btn-clear-cache"
+                      id="btn-purge-cache"
                       style={{
-                        width: '100%', padding: '10px',
+                        width: '100%', padding: 'var(--space-md)',
                         background: clearingCache ? '#555' : '#ff5555',
                         border: 'none', color: '#fff', fontFamily: 'var(--font-mono)',
                         fontSize: '12px', fontWeight: 600, letterSpacing: '0.05em',
@@ -1793,16 +1525,16 @@ export default function App() {
                       onClick={async () => {
                         setClearingCache(true);
                         try {
-                          const res = await fetch(`${API}/clear-cache`, { method: 'DELETE' });
+                          const res = await fetch(`${API}/graph-cache`, { method: 'DELETE' });
                           const data = await res.json();
                           alert(data.status === 'ok'
-                            ? `Cache cleared — ${data.deleted} file(s) removed.`
+                            ? `Graph cache purged: ${data.deleted} graph(s), ${(data.freed / 1e6).toFixed(1)} MB.`
                             : `Error: ${data.message}`);
                         } catch (e) { alert('Error: ' + e.message); }
                         setClearingCache(false);
                       }}
                     >
-                      {clearingCache ? 'CLEARING...' : 'CLEAR GRAPH CACHE'}
+                      {clearingCache ? 'PURGING...' : 'PURGE GRAPH CACHE'}
                     </button>
                   </div>
                 </div>
@@ -1810,12 +1542,12 @@ export default function App() {
             </div>
           )}
 
-          {view === "about" && (
-            <div style={styles.overlay} onClick={() => setView("map")}>
+          {dialog === "about" && (
+            <div style={styles.overlay} onClick={() => setDialog(null)}>
               <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
                 <div style={styles.modalHeader}>
                   <span style={styles.modalTitle}>ABOUT LOOM</span>
-                  <button style={styles.closeBtn} onClick={() => setView("map")}>✕</button>
+                  <button style={styles.closeBtn} onClick={() => setDialog(null)}>✕</button>
                 </div>
 
                 <div style={styles.modalBody}>
@@ -1836,32 +1568,12 @@ export default function App() {
             </div>
           )}
 
-          {/* --- Main Graph View --- */}
+          {/* Main graph */}
           {view === "map" && hasWorkspace && (
             <>
-              {/* Git Status Legend — only shown when git data is present */}
-              {isGitRepo && Object.keys(gitStatus).length > 0 && (
-                <div style={styles.gitLegend}>
-                  <span style={styles.gitLegendTitle}>GIT STATUS</span>
-                  <div style={styles.gitLegendItem}>
-                    <span style={{ ...styles.gitLegendDot, background: '#f0ad4e' }}></span>
-                    Modified
-                  </div>
-                  <div style={styles.gitLegendItem}>
-                    <span style={{ ...styles.gitLegendDot, background: '#5cb85c' }}></span>
-                    Added
-                  </div>
-                  <div style={styles.gitLegendItem}>
-                    <span style={{ ...styles.gitLegendDot, background: '#888888', opacity: 0.45 }}></span>
-                    Deleted
-                  </div>
-                </div>
-              )}
-
-              {/* Node Inspector Panel */}
+              {/* Inspector */}
               {view === "map" && selected && (
                 inspectorCollapsed ? (
-                  /* Slim right strip — click to restore */
                   <div style={{
                     position: 'absolute', right: 0, top: 0, height: '100%',
                     width: '28px',
@@ -1871,7 +1583,7 @@ export default function App() {
                     display: 'flex',
                     flexDirection: 'column',
                     alignItems: 'center',
-                    paddingTop: '12px',
+                    paddingTop: 'var(--space-md)',
                     cursor: 'pointer',
                     transition: 'background var(--transition-fast)'
                   }}
@@ -1882,7 +1594,6 @@ export default function App() {
                   </div>
                 ) : (
                   <div style={{ ...styles.inspector, width: rightWidth }}>
-                    {/* Right resize handle — drag left edge to resize */}
                     <div
                       className="resize-handle resize-handle--right"
                       onMouseDown={startRightResize}
@@ -1890,7 +1601,7 @@ export default function App() {
                     />
                     <div style={styles.inspectorHeader}>
                       <span style={styles.inspectorTitle}>NODE INSPECTOR</span>
-                      <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                      <div style={{ display: 'flex', gap: 'var(--space-xs)', alignItems: 'center' }}>
                         <button
                           title="Hide inspector"
                           style={styles.inspectorClose}
@@ -1911,7 +1622,9 @@ export default function App() {
                     <div style={styles.inspectorBody}>
                       <div style={styles.inspectorSection}>
                         <div style={styles.inspectorLabel}>TYPE</div>
-                        <div style={styles.inspectorValue}>{selected.type}</div>
+                        <div style={styles.inspectorValue}>
+                          {[selected.type, ...(selected.tags || [])].join(' · ')}
+                        </div>
                       </div>
 
                       <div style={styles.inspectorSection}>
@@ -1924,52 +1637,44 @@ export default function App() {
                         <div style={styles.inspectorDetails}>
                           <ReactMarkdown
                             components={{
-                              // Paragraphs
-                              p: ({node, ...props}) => <p style={{margin: '0 0 8px 0', lineHeight: 1.75}} {...props} />,
-                              // Bold / italic
+                              p: ({node, ...props}) => <p style={{margin: '0 0 var(--space-sm) 0', lineHeight: 1.75}} {...props} />,
                               strong: ({node, ...props}) => <strong style={{color: 'var(--text-primary)', fontWeight: 600}} {...props} />,
                               em: ({node, ...props}) => <em style={{color: 'var(--accent-primary)', fontStyle: 'italic'}} {...props} />,
-                              // Inline code — react-markdown v10: `code` is ALWAYS inline here
-                              // Block code is wrapped in `pre` which we handle separately
                               code: ({node, ...props}) => (
                                 <code style={{
                                   background: 'var(--bg-secondary)',
                                   border: '1px solid var(--border-subtle)',
                                   borderRadius: '3px',
-                                  padding: '1px 5px',
+                                  padding: '1px var(--space-xs)',
                                   fontSize: '11px',
                                   fontFamily: 'monospace',
                                   color: 'var(--accent-secondary)',
                                   display: 'inline',
                                 }} {...props} />
                               ),
-                              // Fenced code blocks (``` ... ```)
+                              // Code blocks: a `pre` around a `code`
                               pre: ({node, ...props}) => (
                                 <pre style={{
                                   background: 'var(--bg-secondary)',
                                   border: '1px solid var(--border-subtle)',
                                   borderRadius: '4px',
-                                  padding: '10px',
+                                  padding: 'var(--space-md)',
                                   fontSize: '11px',
                                   overflowX: 'auto',
-                                  margin: '6px 0',
+                                  margin: 'var(--space-sm) 0',
                                   lineHeight: 1.5,
                                   fontFamily: 'monospace',
                                   color: 'var(--text-tertiary)',
                                 }} {...props} />
                               ),
-                              // Headings
-                              h1: ({node, ...props}) => <div style={{color: 'var(--text-primary)', fontWeight: 700, fontSize: '13px', marginBottom: '6px', marginTop: '12px', letterSpacing: '0.05em', textTransform: 'uppercase'}} {...props} />,
-                              h2: ({node, ...props}) => <div style={{color: 'var(--text-primary)', fontWeight: 600, fontSize: '12px', marginBottom: '4px', marginTop: '10px'}} {...props} />,
-                              h3: ({node, ...props}) => <div style={{color: 'var(--accent-primary)', fontWeight: 600, fontSize: '12px', marginBottom: '3px', marginTop: '8px'}} {...props} />,
-                              // Lists
-                              ul: ({node, ...props}) => <ul style={{paddingLeft: '16px', margin: '3px 0 8px 0'}} {...props} />,
-                              ol: ({node, ...props}) => <ol style={{paddingLeft: '16px', margin: '3px 0 8px 0'}} {...props} />,
-                              li: ({node, ...props}) => <li style={{marginBottom: '3px', lineHeight: 1.6}} {...props} />,
-                              // Blockquote
-                              blockquote: ({node, ...props}) => <blockquote style={{borderLeft: '2px solid var(--accent-primary)', margin: '6px 0', paddingLeft: '10px', color: 'var(--text-tertiary)', fontStyle: 'italic'}} {...props} />,
-                              // Horizontal rule
-                              hr: () => <hr style={{border: 'none', borderTop: '1px solid var(--border-subtle)', margin: '10px 0'}} />,
+                              h1: ({node, ...props}) => <div style={{color: 'var(--text-primary)', fontWeight: 700, fontSize: '13px', marginBottom: 'var(--space-sm)', marginTop: 'var(--space-md)', letterSpacing: '0.05em', textTransform: 'uppercase'}} {...props} />,
+                              h2: ({node, ...props}) => <div style={{color: 'var(--text-primary)', fontWeight: 600, fontSize: '12px', marginBottom: 'var(--space-xs)', marginTop: 'var(--space-md)'}} {...props} />,
+                              h3: ({node, ...props}) => <div style={{color: 'var(--accent-primary)', fontWeight: 600, fontSize: '12px', marginBottom: 'var(--space-xs)', marginTop: 'var(--space-sm)'}} {...props} />,
+                              ul: ({node, ...props}) => <ul style={{paddingLeft: 'var(--space-lg)', margin: 'var(--space-xs) 0 var(--space-sm) 0'}} {...props} />,
+                              ol: ({node, ...props}) => <ol style={{paddingLeft: 'var(--space-lg)', margin: 'var(--space-xs) 0 var(--space-sm) 0'}} {...props} />,
+                              li: ({node, ...props}) => <li style={{marginBottom: 'var(--space-xs)', lineHeight: 1.6}} {...props} />,
+                              blockquote: ({node, ...props}) => <blockquote style={{borderLeft: '2px solid var(--accent-primary)', margin: 'var(--space-sm) 0', paddingLeft: 'var(--space-md)', color: 'var(--text-tertiary)', fontStyle: 'italic'}} {...props} />,
+                              hr: () => <hr style={{border: 'none', borderTop: '1px solid var(--border-subtle)', margin: 'var(--space-md) 0'}} />,
                             }}
                           >
                             {details}
@@ -1977,38 +1682,35 @@ export default function App() {
                         </div>
                       </div>
 
-
-                      {/* Dock action buttons */}
-                      <div style={{ ...styles.inspectorSection, display: 'flex', gap: '8px', marginTop: '4px' }}>
+                      <div style={{ ...styles.inspectorSection, display: 'flex', gap: 'var(--space-sm)', marginTop: 'var(--space-xs)' }}>
                         <button
-                          style={{ ...styles.btnPrimary, flex: 1, padding: '8px', fontSize: '11px' }}
-                          onClick={() => openSource(selected)}
+                          style={{ ...styles.btnPrimary, flex: 1, padding: 'var(--space-sm)', fontSize: '11px' }}
+                          onClick={toggleSource}
+                          aria-pressed={showsSource}
                         >
-                          ◫ View Source
+                          ◫ {showsSource ? 'Hide Source' : 'View Source'}
                         </button>
-                        {/* Ask AI only for code nodes — file nodes are too large for context */}
-                        {['function', 'class', 'interface', 'struct', 'method', 'variable', 'constant'].includes(selected.type) && (
+                        {/* Files are too large for the model */}
+                        {isSymbol(selected) && (
                           <button
                             style={{
                               ...styles.btnPrimary,
                               flex: 1,
-                              padding: '8px',
+                              padding: 'var(--space-sm)',
                               fontSize: '11px',
                               background: 'transparent',
                               border: '1px solid var(--accent-primary)',
                               color: 'var(--accent-primary)',
                             }}
-                            onClick={() => {
-                              setDockTab('chat');
-                              setDockOpen(true);
-                            }}
+                            onClick={toggleChat}
+                            aria-pressed={showsChat}
                           >
-                            ✦ Ask AI
+                            ✦ {showsChat ? 'Hide AI' : 'Ask AI'}
                           </button>
                         )}
                       </div>
 
-                      {["function", "class"].includes(selected.type) && (
+                      {isCallable(selected) && (
                         <div style={styles.inspectorSection}>
                           <button
                             style={styles.btnPrimary}
@@ -2024,51 +1726,38 @@ export default function App() {
                 )
               )}
 
-
-
-              <Canvas shadows onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); setShowModeMenu(false); setShowExportMenu(false); setShowSettingsMenu(false); }} style={styles.canvas}>
-                <CameraHandler selected={selected} layout={layoutPositions} sphereRadius={sphereRadius} focusSignal={cameraFocusSignal} dockOpen={dockOpen} />
+              <Canvas shadows onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
+                <Suspense fallback={null}>
+                <CameraHandler selected={selected} layout={layoutPositions} reach={graphView.reach} sphereRadius={sphereRadius} focusSignal={cameraFocusSignal} dockOpen={dockOpen} />
                 <PerspectiveCamera makeDefault position={[0, sphereRadius * 2, sphereRadius * 2.8]} fov={35} far={10000} />
                 <ambientLight intensity={0.15} />
                 <pointLight position={[20, 100, 20]} intensity={2.5} color="#a3ff5c" />
                 {filteredNodes.map(n => {
-                  const status = gitOverlayEnabled ? gitStatus[n.id] : null;
                   const isMultiSelected = selectedNodes.has(n.id);
-                  const isDeleted = status === 'D';
                   const nodeColor = getNodeColor(n);
-
-                  // Determine outline color based on git status (only if enabled)
-                  let outlineColor = null;
-                  if (gitOverlayEnabled && status === 'M') outlineColor = '#f0ad4e'; // Amber for modified
-                  else if (gitOverlayEnabled && status === 'A') outlineColor = '#5cb85c'; // Green for added
-                  else if (isMultiSelected) outlineColor = '#00ffff'; // Cyan for multi-selected
 
                   return layoutPositions[n.id] && (
                     <Float key={`${n.id}-${isMultiSelected}`} position={layoutPositions[n.id]} speed={2}>
-                      {/* Outline ring for git status or selection */}
-                      {outlineColor && (
+                      {isMultiSelected && (
                         <mesh>
                           <ringGeometry args={[
                             (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.3,
                             (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.5,
                             32
                           ]} />
-                          <meshBasicMaterial color={outlineColor} transparent opacity={0.8} />
+                          <meshBasicMaterial color="#00ffff" transparent opacity={0.8} />
                         </mesh>
                       )}
-                      {/* Main node sphere */}
                       <mesh onClick={(e) => handleNodeClick(e, n)}>
                         <sphereGeometry args={[n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8]} />
                         <meshStandardMaterial
                           color={nodeColor}
                           emissive={nodeColor}
                           emissiveIntensity={selected?.id === n.id ? 3 : 1.5}
-                          transparent={isDeleted}
-                          opacity={isDeleted ? 0.45 : 1}
                         />
                       </mesh>
                       <Billboard position={[0, 4, 0]}>
-                        <Text fontSize={0.8} color={isDeleted ? "#888888" : "#e8e8ea"} fillOpacity={isDeleted ? 0.45 : 1}>{n.label}</Text>
+                        <Label fontSize={0.8 * labelScale} color="#e8e8ea">{n.label}</Label>
                       </Billboard>
                     </Float>
                   );
@@ -2077,20 +1766,21 @@ export default function App() {
                   <Line
                     key={i}
                     points={[layoutPositions[l.source], layoutPositions[l.target]]}
-                    color={l.type === 'call' ? '#a3ff5c' : '#3a3a3e'}
-                    lineWidth={l.type === 'call' ? 1.5 : 0.4}
+                    color={l.type === 'call' ? '#a3ff5c' : '#8a8a96'}
+                    lineWidth={l.type === 'call' ? 1.5 : 0.8}
                     transparent
-                    opacity={0.6}
+                    opacity={0.65}
                   />
                 ))}
                 <ContactShadows position={[0, -40, 0]} opacity={0.3} scale={200} blur={2.5} far={40} />
+                </Suspense>
               </Canvas>
             </>
           )}
 
           {view === "callers" && callersGraphData && (
             <>
-              <div style={styles.callersControls}>
+              <div style={{ ...styles.callersControls, maxWidth: `calc(${callGraphWidth} - 2 * var(--space-lg))` }}>
                 <button
                   onClick={() => {
                     const currentSelected = selected;
@@ -2107,10 +1797,9 @@ export default function App() {
                   ← Back
                 </button>
 
-                {/* Perspective badge */}
                 <div style={{
-                  display: 'flex', alignItems: 'center', gap: 4,
-                  padding: '3px 10px',
+                  display: 'flex', alignItems: 'center', gap: 'var(--space-xs)',
+                  padding: 'var(--space-xs) var(--space-md)',
                   background: callPerspective === 'forward' ? 'rgba(163,255,92,0.12)' : 'rgba(92,156,255,0.12)',
                   border: `1px solid ${callPerspective === 'forward' ? 'rgba(163,255,92,0.35)' : 'rgba(92,156,255,0.35)'}`,
                   borderRadius: 2, fontSize: '11px', fontFamily: 'var(--font-mono)',
@@ -2144,49 +1833,26 @@ export default function App() {
                 </div>
               </div>
 
-              <Canvas shadows onPointerMissed={() => { }} style={styles.canvas}>
-                <CameraControls makeDefault minDistance={10} maxDistance={500} />
+              <Canvas shadows onPointerMissed={() => { }} style={{ ...styles.canvas, width: `calc(${callGraphWidth})` }}>
+                <Suspense fallback={null}>
+                <CallGraphCamera width={callGraphLayout.width} depth={callGraphLayout.depth} />
                 <PerspectiveCamera makeDefault position={[0, 50, 100]} fov={35} />
                 <ambientLight intensity={0.15} />
                 <pointLight position={[20, 100, 20]} intensity={2.5} color="#a3ff5c" />
 
-                {/* Render callers graph nodes */}
+                {/* Nodes */}
                 {(() => {
-                  // Use memoized filtered data
                   if (!filteredGraph) return null;
                   const { nodes: filteredNodes } = filteredGraph;
 
-                  // Group nodes by depth for horizontal spacing
-                  const nodesByDepth = {};
-                  filteredNodes.forEach(node => {
-                    if (!nodesByDepth[node.depth]) nodesByDepth[node.depth] = [];
-                    nodesByDepth[node.depth].push(node);
-                  });
+                  const nodePositions = callGraphLayout.positions;
 
-                  // Calculate positions: selected at top, callers below in rows
-                  const nodePositions = {};
-                  Object.keys(nodesByDepth).forEach(depth => {
-                    const nodesAtDepth = nodesByDepth[depth];
-                    const spacing = 25;
-                    const startX = -((nodesAtDepth.length - 1) * spacing) / 2;
-                    nodesAtDepth.forEach((node, idx) => {
-                      nodePositions[node.id] = [
-                        startX + idx * spacing,  // X: horizontal spread
-                        0,                         // Y: flat
-                        parseInt(depth) * 30       // Z: depth levels go back
-                      ];
-                    });
-                  });
-
-                  // Use filtered nodes for rendering
                   const visibleNodes = filteredNodes;
 
-                  // Toggle SCC expansion
-                  const toggleSCC = (sccId, memberCount) => {
-                    if (memberCount > 10) {
-                      // Large SCC - confirm first
-                      if (!window.confirm(`This cycle has ${memberCount} functions. Show all?`)) return;
-                    }
+                  const toggleSCC = async (sccId, memberCount) => {
+                    // In the desktop app, confirm() answers with a promise
+                    if (memberCount > 10 && !expandedSCCs.has(sccId)
+                      && !(await window.confirm(`This cycle has ${memberCount} functions. Show all?`))) return;
                     setExpandedSCCs(prev => {
                       const next = new Set(prev);
                       if (next.has(sccId)) next.delete(sccId);
@@ -2195,7 +1861,6 @@ export default function App() {
                     });
                   };
 
-                  // Truncate file path for display
                   const truncatePath = (path) => {
                     if (!path) return '';
                     const parts = path.replace(/\\/g, '/').split('/');
@@ -2210,10 +1875,10 @@ export default function App() {
                     const isExpanded = expandedSCCs.has(node.sccId);
                     const otherCount = (node.sccInfo?.memberCount || 1) - 1;
 
-                    // Color: green for center, red for cycle, blue for normal
+                    // Green in the center, red in a cycle, otherwise blue
                     const nodeColor = isCenter ? "#00ff88" : (inCycle ? "#ff6b6b" : "#2492ce");
 
-                    // Complexity Badge Logic
+                    // Whether to say how many called functions are not shown
                     const showComplexityBadge = node.truncatedCalls || (node.totalCallees && node.totalCallees > 10);
                     const hiddenChildCount = node.totalCallees ? Math.max(0, node.totalCallees - (visibleNodes.filter(n => n.depth === node.depth + 1).length)) : 0;
                     const showBadge = showComplexityBadge || (callPerspective === 'forward' && hiddenChildCount > 0 && !isCenter);
@@ -2228,16 +1893,15 @@ export default function App() {
                             emissiveIntensity={isCenter ? 3 : (inCycle ? 2.5 : 1.5)}
                           />
                         </mesh>
-                        <Billboard position={[0, 4, 0]}>
-                          <Text fontSize={0.8} color="#e8e8ea">{node.name}</Text>
+                        <Billboard position={[0, isCenter ? 5.5 : 4, 0]}>
+                          <Label fontSize={0.8} color="#e8e8ea">{node.name}</Label>
                         </Billboard>
-                        {/* File origin label */}
-                        <Billboard position={[0, 2.5, 0]}>
-                          <Text fontSize={0.35} color="#888">{truncatePath(node.fileId)}</Text>
+                        <Billboard position={[0, isCenter ? 4.2 : 2.7, 0]}>
+                          <Label fontSize={0.45} color="#888">{truncatePath(node.fileId)}</Label>
                         </Billboard>
                         {node.isEntryPoint && (
                           <Billboard position={[0, -4, 0]}>
-                            <Text fontSize={0.6} color="#ff4444">ENTRY</Text>
+                            <Label fontSize={0.6} color="#ff4444">ENTRY</Label>
                           </Billboard>
                         )}
                         {inCycle && !node.isEntryPoint && (
@@ -2250,15 +1914,15 @@ export default function App() {
                               <planeGeometry args={[3, 1]} />
                               <meshBasicMaterial transparent opacity={0} />
                             </mesh>
-                            <Text fontSize={0.5} color="#ff6b6b">
+                            <Label fontSize={0.5} color="#ff6b6b">
                               {isExpanded ? "♻ ▼" : `♻ +${otherCount}`}
-                            </Text>
+                            </Label>
                             {hoveredCycleNode === node.id && !isExpanded && (
                               <Html center style={{ pointerEvents: 'none' }}>
                                 <div style={{
                                   background: 'rgba(0,0,0,0.85)',
                                   color: '#fff',
-                                  padding: '6px 10px',
+                                  padding: 'var(--space-sm) var(--space-md)',
                                   borderRadius: '4px',
                                   fontSize: '12px',
                                   whiteSpace: 'nowrap',
@@ -2271,12 +1935,12 @@ export default function App() {
                           </Billboard>
                         )}
 
-                        {/* Complexity / More Badge */}
+                        {/* Calls more than is shown: click to continue from here */}
                         {!inCycle && showBadge && (
                           <Billboard position={[0, -3.5, 0]}>
                             <mesh onClick={(e) => {
                               e.stopPropagation();
-                              // FIX: Sync main selection to avoid view reset
+                              // A selection in another file would close the call graph
                               const mainNode = nodes.find(n => n.id === node.id);
                               setSelected(mainNode || null);
 
@@ -2285,9 +1949,9 @@ export default function App() {
                               <planeGeometry args={[4, 1.2]} />
                               <meshBasicMaterial color="#333" transparent opacity={0.8} />
                             </mesh>
-                            <Text fontSize={0.45} color="#fff" position={[0, 0, 0.1]}>
+                            <Label fontSize={0.45} color="#fff" position={[0, 0, 0.1]}>
                               {node.truncatedCalls ? `+${node.totalCallees} (Truncated)` : `+${hiddenChildCount} more`}
-                            </Text>
+                            </Label>
                           </Billboard>
                         )}
                       </Float>
@@ -2295,52 +1959,28 @@ export default function App() {
                   });
                 })()}
 
-                {/* Render directional edges (caller → callee) with arrow indication */}
+                {/* Calls, as lines with an arrow at the called function */}
                 {(() => {
-                  // Use memoized filtered data
                   if (!filteredGraph) return null;
-                  const { nodes: filteredNodes, edges: filteredEdges } = filteredGraph;
+                  const { nodes: shownNodes, edges: filteredEdges } = filteredGraph;
+                  const centerId = shownNodes.find(n => n.depth === 0)?.id;
 
-                  // Recalculate positions for edges using filtered nodes
-                  const nodesByDepth = {};
-                  filteredNodes.forEach(node => {
-                    if (!nodesByDepth[node.depth]) nodesByDepth[node.depth] = [];
-                    nodesByDepth[node.depth].push(node);
-                  });
-
-                  const nodePositions = {};
-                  Object.keys(nodesByDepth).forEach(depth => {
-                    const nodesAtDepth = nodesByDepth[depth];
-                    const spacing = 25;
-                    const startX = -((nodesAtDepth.length - 1) * spacing) / 2;
-                    nodesAtDepth.forEach((node, idx) => {
-                      nodePositions[node.id] = [
-                        startX + idx * spacing,
-                        0,
-                        parseInt(depth) * 30
-                      ];
-                    });
-                  });
+                  const nodePositions = callGraphLayout.positions;
 
                   return filteredEdges.map((edge, i) => {
                     const callerPos = nodePositions[edge.caller];
                     const calleePos = nodePositions[edge.callee];
                     if (!callerPos || !calleePos) return null;
 
-                    // Arrow goes from caller to callee (direction of call)
-                    // Calculate direction vector and arrow position
                     const dx = calleePos[0] - callerPos[0];
                     const dz = calleePos[2] - callerPos[2];
                     const angle = Math.atan2(dx, dz);
 
-                    // Position arrow 80% along the line (closer to callee)
-                    const arrowPos = [
-                      callerPos[0] + dx * 0.8,
-                      0,
-                      callerPos[2] + dz * 0.8
-                    ];
+                    // The arrow's tip touches the called node (the centre one is bigger)
+                    const calleeRadius = calleePos === nodePositions[centerId] ? 3 : 1.5;
+                    const along = 1 - (calleeRadius + 1.2) / Math.hypot(dx, dz);
+                    const arrowPos = [callerPos[0] + dx * along, 0, callerPos[2] + dz * along];
 
-                    // Cycle edges are red/orange, normal edges are green
                     const edgeColor = edge.isCycleEdge ? "#ff6b6b" : "#a3ff5c";
 
                     return (
@@ -2352,7 +1992,6 @@ export default function App() {
                           transparent
                           opacity={edge.isCycleEdge ? 1 : 0.8}
                         />
-                        {/* Arrow head pointing toward callee */}
                         <mesh
                           position={arrowPos}
                           rotation={[Math.PI / 2, 0, -angle]}
@@ -2366,11 +2005,12 @@ export default function App() {
                 })()}
 
                 <ContactShadows position={[0, -20, 0]} opacity={0.3} scale={100} blur={2.5} far={40} />
+                </Suspense>
               </Canvas>
 
-              {/* Transparency Indicator */}
+              {/* What the filters hide */}
               {filteredGraph && (filteredGraph.hiddenStats.nodes > 0 || filteredGraph.hiddenStats.sccs > 0) && (
-                <div style={styles.hiddenIndicator}>
+                <div style={{ ...styles.hiddenIndicator, left: `calc(${callGraphWidth} / 2)` }}>
                   ⚠
                   {filteredGraph.hiddenStats.nodes > 0 && ` ${filteredGraph.hiddenStats.nodes} nodes hidden`}
                   {filteredGraph.hiddenStats.sccs > 0 && ` | 🔁 ${filteredGraph.hiddenStats.sccs} SCCs collapsed`}
@@ -2380,7 +2020,7 @@ export default function App() {
                       background: 'transparent',
                       border: '1px solid #ffc107',
                       color: '#ffc107',
-                      padding: '2px 8px',
+                      padding: '2px var(--space-sm)',
                       fontSize: '10px',
                       cursor: 'pointer'
                     }}
@@ -2390,7 +2030,7 @@ export default function App() {
                 </div>
               )}
 
-              {/* Node Inspector Panel */}
+              {/* Inspector */}
               {inspectorNode && (
                 <div style={styles.inspectorPanel}>
                   <div style={styles.inspectorPanelHeader}>
@@ -2403,51 +2043,46 @@ export default function App() {
                     >×</button>
                   </div>
                   <div style={styles.inspectorMeta}>
-                    <span style={styles.inspectorMetaItem}>📁 {inspectorNode.fileId}</span>
-                    <span style={styles.inspectorMetaItem}>📊 Depth: {inspectorNode.depth}</span>
+                    {inspectorNode.fileId && <span style={styles.inspectorMetaItem}>📁 {inspectorNode.fileId}</span>}
+                    {inspectorNode.depth !== undefined && <span style={styles.inspectorMetaItem}>📊 Depth: {inspectorNode.depth}</span>}
                     {inspectorNode.inCycle && <span style={{ ...styles.inspectorMetaItem, color: '#ff6b6b' }}>♻ In Cycle</span>}
                   </div>
                   <div style={styles.inspectorActions}>
                     <button
                       onClick={() => {
-                        // Navigate to main graph and focus on this node
                         const nodeId = inspectorNode.id;
                         const nodeName = inspectorNode.name;
                         setView("map");
                         setInspectorNode(null);
-                        // Find the sorting node in main graph by ID (with delay for layout)
+                        // Wait until the main graph is back
                         setTimeout(() => {
-                          // Try exact ID match first
                           let mainNode = nodes.find(n => n.id === nodeId);
-                          // Fallback: match by label/name and type
                           if (!mainNode) {
-                            mainNode = nodes.find(n => n.label === nodeName && (n.type === "function" || n.type === "class"));
+                            mainNode = nodes.find(n => n.label === nodeName && isCallable(n));
                           }
                           if (mainNode) {
                             setSelected(mainNode);
-                            // Always increment signal so CameraHandler re-fires
-                            // even if mainNode === previously selected node
+                            // It may have been selected already
                             setCameraFocusSignal(k => k + 1);
                           } else {
                             console.warn("Node not found in main graph:", nodeId, nodeName);
                           }
                         }, 150);
                       }}
-                      style={styles.btnSecondary}
+                      style={{ ...styles.btnSecondary, flex: '1 1 auto' }}
                     >
                       View in Main Graph →
                     </button>
                     <button
                       onClick={() => {
-                        // FIX: Sync main selection to avoid view reset due to file context mismatch
+                        // A selection in another file would close the call graph
                         const mainNode = nodes.find(n => n.id === inspectorNode.id);
                         setSelected(mainNode || null);
 
-                        // Go deeper from this node
                         setInspectorNode(null);
                         fetchCallersGraph(inspectorNode, callPerspective);
                       }}
-                      style={{ ...styles.btnPrimary, flex: 1 }}
+                      style={{ ...styles.btnPrimary, flex: '1 1 auto' }}
                     >
                       Pivot to this Node ⚡
                     </button>
@@ -2462,7 +2097,6 @@ export default function App() {
           )}
         </div>
         
-        {/* Bottom Dock component */}
         <BottomDock 
           dockOpen={dockOpen}
           setDockOpen={setDockOpen}
@@ -2477,6 +2111,9 @@ export default function App() {
           setChatInput={setChatInput}
           chatLoading={chatLoading}
           sendChatMessage={sendChatMessage}
+          ollamaNotice={ollamaNotice}
+          onStartOllama={startOllamaFromChat}
+          onDismissOllamaNotice={() => setOllamaNotice(null)}
           chatContextNode={chatContextNode}
           setChatContextNode={setChatContextNode}
           selected={selected}
@@ -2488,18 +2125,7 @@ export default function App() {
   );
 }
 
-
-
-
 const styles = {
-  container: {
-    width: '100vw',
-    height: '100vh',
-    background: 'var(--bg-primary)',
-    fontFamily: 'var(--font-mono)',
-    overflow: 'hidden',
-    position: 'relative'
-  },
 
   canvas: {
     position: 'absolute',
@@ -2509,92 +2135,12 @@ const styles = {
     height: '100%'
   },
 
-  commandBar: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    width: '100%',
-    height: '48px',
-    background: 'var(--bg-secondary)',
-    borderBottom: `1px solid var(--border-default)`,
-    zIndex: 1000,
-    display: 'flex',
-    alignItems: 'center',
-    padding: '0 var(--space-lg)',
-    gap: 'var(--space-xl)',
-    boxSizing: 'border-box'
-  },
-
-  branding: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-sm)',
-    cursor: 'pointer',
-    transition: 'opacity var(--transition-fast)'
-  },
-
-  logoIcon: {
-    width: '20px',
-    height: '20px',
-    objectFit: 'contain',
-    opacity: 0.9
-  },
-
-  logoText: {
-    fontSize: '12px',
-    fontWeight: 600,
-    letterSpacing: '0.15em',
-    color: 'var(--text-secondary)',
-    textTransform: 'uppercase'
-  },
-
-  tabNav: {
-    display: 'flex',
-    gap: 'var(--space-xs)',
-    flex: 1
-  },
-
-  tab: {
-    background: 'none',
-    border: 'none',
-    color: 'var(--text-tertiary)',
-    padding: '8px 16px',
-    cursor: 'pointer',
-    fontSize: '13px',
-    fontFamily: 'var(--font-mono)',
-    transition: 'all var(--transition-fast)',
-    borderBottom: '2px solid transparent',
-    marginBottom: '-1px'
-  },
-
-  tabActive: {
-    color: 'var(--text-primary)',
-    borderBottomColor: 'var(--accent-primary)'
-  },
-
-  scanControls: {
-    display: 'flex',
-    gap: 'var(--space-sm)',
-    alignItems: 'center'
-  },
-
-  pathInput: {
-    background: 'var(--bg-tertiary)',
-    border: `1px solid var(--border-default)`,
-    color: 'var(--text-primary)',
-    padding: '8px 12px',
-    fontSize: '12px',
-    fontFamily: 'var(--font-mono)',
-    width: '320px',
-    outline: 'none',
-    transition: 'border-color var(--transition-fast)'
-  },
-
   btnPrimary: {
+    whiteSpace: 'nowrap',
     background: 'var(--accent-primary)',
-    border: 'none',
+    border: '1px solid transparent',
     color: 'var(--bg-primary)',
-    padding: '8px 20px',
+    padding: 'var(--space-sm) var(--space-lg)',
     fontSize: '12px',
     fontWeight: 600,
     fontFamily: 'var(--font-mono)',
@@ -2604,10 +2150,11 @@ const styles = {
   },
 
   btnSecondary: {
+    whiteSpace: 'nowrap',
     background: 'transparent',
     border: `1px solid var(--border-default)`,
     color: 'var(--text-secondary)',
-    padding: '7px 16px',
+    padding: 'var(--space-sm) var(--space-lg)',
     fontSize: '12px',
     fontFamily: 'var(--font-mono)',
     cursor: 'pointer',
@@ -2618,7 +2165,7 @@ const styles = {
     background: 'transparent',
     border: `1px solid var(--border-default)`,
     color: 'var(--text-tertiary)',
-    padding: '8px 12px',
+    padding: 'var(--space-sm) var(--space-md)',
     fontSize: '11px',
     fontFamily: 'var(--font-mono)',
     cursor: 'pointer',
@@ -2626,79 +2173,6 @@ const styles = {
     marginTop: 'var(--space-sm)',
     width: '100%',
     textAlign: 'left'
-  },
-
-  controlStrip: {
-    position: 'absolute',
-    bottom: 'var(--space-lg)',
-    left: 'var(--space-lg)',
-    zIndex: 100,
-    display: 'flex',
-    gap: 'var(--space-md)',
-    alignItems: 'center'
-  },
-
-  controlBtn: {
-    background: 'var(--bg-tertiary)',
-    border: `1px solid var(--border-emphasis)`,
-    color: 'var(--text-secondary)',
-    padding: '10px 16px',
-    fontSize: '12px',
-    fontFamily: 'var(--font-mono)',
-    cursor: 'pointer',
-    transition: 'all var(--transition-fast)',
-    backdropFilter: 'blur(10px)'
-  },
-
-  searchInput: {
-    background: 'var(--bg-tertiary)',
-    border: `1px solid var(--border-emphasis)`,
-    color: 'var(--text-primary)',
-    padding: '10px 14px',
-    fontSize: '12px',
-    fontFamily: 'var(--font-mono)',
-    width: '200px',
-    outline: 'none',
-    transition: 'border-color var(--transition-fast)',
-    backdropFilter: 'blur(10px)'
-  },
-
-  filterPanel: {
-    position: 'absolute',
-    bottom: '52px',
-    left: 0,
-    width: '240px',
-    background: 'var(--bg-tertiary)',
-    border: `1px solid var(--border-emphasis)`,
-    padding: 'var(--space-lg)',
-    zIndex: 200,
-    animation: 'slideDown 0.2s ease',
-    backdropFilter: 'blur(10px)'
-  },
-
-  filterSection: {
-    marginBottom: 'var(--space-sm)'
-  },
-
-  filterHeader: {
-    fontSize: '10px',
-    color: 'var(--text-tertiary)',
-    letterSpacing: '0.1em',
-    marginBottom: 'var(--space-sm)',
-    fontWeight: 600,
-    textTransform: 'uppercase'
-  },
-
-  filterItem: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    padding: 'var(--space-sm)',
-    fontSize: '12px',
-    color: 'var(--text-primary)',
-    cursor: 'pointer',
-    transition: 'background var(--transition-fast)',
-    marginBottom: '2px'
   },
 
   inspector: {
@@ -2772,26 +2246,15 @@ const styles = {
     lineHeight: 1.7,
   },
 
-  codeBlock: {
-    background: 'var(--bg-secondary)',
-    border: `1px solid var(--border-subtle)`,
-    padding: 'var(--space-md)',
-    fontSize: '11px',
-    color: 'var(--text-tertiary)',
-    lineHeight: 1.6,
-    overflowX: 'auto',
-    maxHeight: '300px',
-    margin: 0
-  },
-
   callersControls: {
     position: 'absolute',
-    top: '12px',
+    top: 'var(--space-lg)',
     left: 'var(--space-lg)',
     zIndex: 100,
     display: 'flex',
     gap: 'var(--space-md)',
     alignItems: 'center',
+    flexWrap: 'wrap',
     background: 'var(--bg-tertiary)',
     padding: 'var(--space-md)',
     border: '1px solid var(--border-emphasis)',
@@ -2810,91 +2273,17 @@ const styles = {
     background: 'var(--bg-secondary)',
     border: '1px solid var(--border-default)',
     color: 'var(--text-primary)',
-    padding: '4px 8px',
+    padding: 'var(--space-xs) var(--space-sm)',
     fontSize: '11px',
     width: '40px',
     fontFamily: 'var(--font-mono)'
   },
 
-  callersTree: {
-    marginTop: 'var(--space-md)'
-  },
-
-  callerNode: {
-    padding: '8px',
-    fontSize: '11px',
-    color: 'var(--text-primary)',
-    borderLeft: '2px solid var(--border-emphasis)',
-    marginBottom: '4px',
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-sm)'
-  },
-
-  depthBadge: {
-    background: 'var(--accent-primary)',
-    color: 'var(--bg-primary)',
-    padding: '2px 6px',
-    fontSize: '9px',
-    fontWeight: 600,
-    borderRadius: '2px'
-  },
-
-  entryPointBadge: {
-    background: 'var(--error)',
-    color: '#fff',
-    padding: '2px 6px',
-    fontSize: '9px',
-    fontWeight: 600,
-    borderRadius: '2px',
-    marginLeft: 'auto'
-  },
-
-  warningBadge: {
-    background: 'rgba(255, 193, 7, 0.1)',
-    border: '1px solid rgba(255, 193, 7, 0.3)',
-    color: '#ffc107',
-    padding: '8px',
-    fontSize: '11px',
-    marginTop: 'var(--space-sm)',
-    marginBottom: 'var(--space-md)'
-  },
-
-  errorMessage: {
-    background: 'rgba(244, 67, 54, 0.1)',
-    border: '1px solid rgba(244, 67, 54, 0.3)',
-    color: '#f44336',
-    padding: 'var(--space-md)',
-    fontSize: '11px',
-    lineHeight: 1.5
-  },
-
-  perspectiveToggle: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '4px',
-    fontSize: '10px',
-    color: 'var(--text-secondary)',
-    marginBottom: '0px'
-  },
-
-  radioLabel: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '6px',
-    cursor: 'pointer',
-    fontSize: '11px',
-    color: 'var(--text-primary)'
-  },
-
   overlay: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    width: '100vw',
-    height: '100vh',
+    position: 'fixed',  // over the whole window, not just the graph
+    inset: 0,
     background: 'rgba(10, 10, 11, 0.92)',
-    zIndex: 1000,
+    zIndex: 5000,
     display: 'flex',
     justifyContent: 'center',
     alignItems: 'center',
@@ -2962,7 +2351,7 @@ const styles = {
     background: 'var(--bg-tertiary)',
     border: `1px solid var(--border-default)`,
     color: 'var(--text-primary)',
-    padding: '12px',
+    padding: 'var(--space-md)',
     fontSize: '13px',
     fontFamily: 'var(--font-mono)',
     outline: 'none',
@@ -2987,19 +2376,12 @@ const styles = {
     marginTop: 'var(--space-md)'
   },
 
-  link: {
-    color: 'var(--accent-primary)',
-    textDecoration: 'none',
-    borderBottom: `1px solid transparent`,
-    transition: 'border-color var(--transition-fast)'
-  },
-
-  // Inspector Panel (Callers Graph)
+  // Inspector of the call graph
   inspectorPanel: {
     position: 'absolute',
     top: 0,
     right: 0,
-    width: '400px',
+    width: CALL_PANEL_WIDTH,
     height: '100%',
     background: 'var(--bg-tertiary)',
     borderLeft: `1px solid var(--border-default)`,
@@ -3030,7 +2412,7 @@ const styles = {
     color: 'var(--text-tertiary)',
     fontSize: '20px',
     cursor: 'pointer',
-    padding: '0 4px',
+    padding: '0 var(--space-xs)',
     lineHeight: 1
   },
 
@@ -3048,7 +2430,10 @@ const styles = {
   },
 
   inspectorActions: {
-    padding: 'var(--space-md) var(--space-lg)',
+    padding: 'var(--space-lg)',
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: 'var(--space-md)',
     borderBottom: `1px solid var(--border-subtle)`
   },
 
@@ -3075,34 +2460,6 @@ const styles = {
     wordBreak: 'break-word'
   },
 
-  filterControls: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-md)',
-    marginLeft: 'var(--space-lg)',
-    padding: 'var(--space-xs) 0'
-  },
-
-  filterSelect: {
-    background: 'var(--bg-tertiary)',
-    border: '1px solid var(--border-default)',
-    color: 'var(--text-primary)',
-    padding: '4px 8px',
-    fontSize: '11px',
-    fontFamily: 'var(--font-mono)',
-    cursor: 'pointer',
-    outline: 'none'
-  },
-
-  filterCheckbox: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-xs)',
-    fontSize: '11px',
-    color: 'var(--text-secondary)',
-    cursor: 'pointer'
-  },
-
   hiddenIndicator: {
     position: 'absolute',
     bottom: 'var(--space-lg)',
@@ -3120,129 +2477,4 @@ const styles = {
     zIndex: 100
   },
 
-  // Export Dropdown Styles
-  exportDropdown: {
-    position: 'absolute',
-    top: '100%',
-    left: 0,
-    marginTop: '4px',
-    background: 'var(--bg-secondary)',
-    border: '1px solid var(--border-emphasis)',
-    minWidth: '160px',
-    zIndex: 1000,
-    boxShadow: '0 4px 12px rgba(0, 0, 0, 0.4)'
-  },
-
-  exportOption: {
-    padding: '10px 14px',
-    fontSize: '12px',
-    color: 'var(--text-primary)',
-    cursor: 'pointer',
-    fontFamily: 'var(--font-mono)',
-    transition: 'background var(--transition-fast)'
-  },
-
-  exportHint: {
-    padding: '8px 14px',
-    fontSize: '10px',
-    color: 'var(--text-tertiary)',
-    borderTop: '1px solid var(--border-subtle)',
-    fontStyle: 'italic'
-  },
-
-  // Git Status Legend Styles
-  gitLegend: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '12px',
-    marginLeft: '16px',
-    padding: '6px 12px',
-    background: 'rgba(255, 255, 255, 0.03)',
-    border: '1px solid var(--border-subtle)',
-    fontSize: '10px',
-    color: 'var(--text-secondary)'
-  },
-
-  gitLegendTitle: {
-    fontSize: '9px',
-    color: 'var(--text-tertiary)',
-    letterSpacing: '0.1em',
-    fontWeight: 600,
-    textTransform: 'uppercase'
-  },
-
-  gitLegendItem: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '5px',
-    fontSize: '10px',
-    color: 'var(--text-secondary)'
-  },
-
-  gitLegendDot: {
-    width: '8px',
-    height: '8px',
-    borderRadius: '50%',
-    display: 'inline-block'
-  },
-
-  // Consolidated Dropdown Styles
-  dropdownContainer: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '8px',
-    marginLeft: 'auto'
-  },
-
-  dropdown: {
-    position: 'absolute',
-    top: '100%',
-    left: 0,
-    marginTop: '4px',
-    background: 'var(--bg-secondary)',
-    border: '1px solid var(--border-emphasis)',
-    minWidth: '180px',
-    zIndex: 1000,
-    boxShadow: '0 4px 16px rgba(0, 0, 0, 0.5)'
-  },
-
-  dropdownSection: {
-    padding: '8px 14px 4px',
-    fontSize: '9px',
-    color: 'var(--text-tertiary)',
-    letterSpacing: '0.1em',
-    fontWeight: 600,
-    textTransform: 'uppercase'
-  },
-
-  dropdownOption: {
-    padding: '10px 14px',
-    fontSize: '12px',
-    color: 'var(--text-primary)',
-    cursor: 'pointer',
-    fontFamily: 'var(--font-mono)',
-    transition: 'background var(--transition-fast)',
-    ':hover': {
-      background: 'var(--bg-tertiary)'
-    }
-  },
-
-  dropdownOptionActive: {
-    background: 'rgba(163, 255, 92, 0.1)',
-    color: 'var(--accent-primary)'
-  },
-
-  dropdownDivider: {
-    height: '1px',
-    background: 'var(--border-subtle)',
-    margin: '4px 0'
-  },
-
-  dropdownHint: {
-    padding: '8px 14px',
-    fontSize: '10px',
-    color: 'var(--text-tertiary)',
-    borderTop: '1px solid var(--border-subtle)',
-    fontStyle: 'italic'
-  }
 };

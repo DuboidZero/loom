@@ -1,30 +1,17 @@
 /**
- * GitInstaller Component
+ * First screen of every start: Loom needs Git to clone from GitHub, so this
+ * checks that it is there before anything else.
  *
- * Handles first-launch Git detection and silent installation.
- *
- * Windows: Checks via PowerShell, silently downloads & installs Git for Windows.
- * Linux:   Checks via /bin/sh. Git is expected to be installed by the user;
- *          this component just verifies it's present and proceeds.
- * macOS:   Checks via /bin/sh. Falls through to onReady() if git is found.
- *
- * Features:
- * - Silent install with no user prompts (Windows only; Git is required)
- * - Progress UI with live status updates
- * - 5-minute timeout watchdog (Windows install)
- * - PATH refresh after install (Windows edge case prevention)
- * - Error handling with retry capability
+ * On Windows a missing Git is downloaded and installed without questions. On
+ * Linux and macOS that needs the system's package manager, so the screen says
+ * which command to run instead.
  */
 import React, { useState, useEffect, useRef } from 'react';
 import { Command } from '@tauri-apps/plugin-shell';
 
-// ---------------------------------------------------------------------------
-// OS Detection — true for any non-Windows platform
-// ---------------------------------------------------------------------------
 const IS_WINDOWS = navigator.userAgent.toLowerCase().includes('windows') ||
   (typeof window !== 'undefined' && window.navigator.platform.toLowerCase().startsWith('win'));
 
-// Installation states
 const STATES = {
   CHECKING: 'checking',
   INSTALLING: 'installing',
@@ -32,7 +19,7 @@ const STATES = {
   ERROR: 'error'
 };
 
-// Progress stages (Windows install path only)
+// Lines that the Windows install script prints, and what to show for them
 const PROGRESS_STAGES = {
   DOWNLOADING: { percent: 30, text: 'Downloading Git...' },
   INSTALLING: { percent: 70, text: 'Installing Git (this may take a minute)...' },
@@ -41,11 +28,8 @@ const PROGRESS_STAGES = {
 };
 
 const STORAGE_KEY = 'loom_git_installed';
-const INSTALL_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
 
-// ---------------------------------------------------------------------------
-// Linux / macOS: check git via /bin/sh
-// ---------------------------------------------------------------------------
 async function checkGitInstalledUnix() {
   try {
     const cmd = Command.create('sh', ['-c', 'which git && git --version']);
@@ -58,9 +42,6 @@ async function checkGitInstalledUnix() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Windows: check git via PowerShell
-// ---------------------------------------------------------------------------
 async function checkGitInstalledWindows() {
   try {
     const checkScript = `
@@ -108,9 +89,6 @@ async function getGitVersion() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Main component
-// ---------------------------------------------------------------------------
 export default function GitInstaller({ onReady }) {
   const [state, setState] = useState(STATES.CHECKING);
   const [progress, setProgress] = useState(0);
@@ -122,7 +100,6 @@ export default function GitInstaller({ onReady }) {
 
   useEffect(() => {
     const checkStatus = async () => {
-      // Quick localStorage check
       if (localStorage.getItem(STORAGE_KEY) === 'true') {
         const isGitInstalled = await checkGitInstalled();
         if (isGitInstalled) {
@@ -141,11 +118,9 @@ export default function GitInstaller({ onReady }) {
         setState(STATES.READY);
         setTimeout(() => onReady(), 300);
       } else if (IS_WINDOWS) {
-        // Windows: silently install
         console.log('Git not found (Windows), starting silent installation...');
         handleInstallWindows();
       } else {
-        // Linux/macOS: can't auto-install — show error with instructions
         setErrorMessage(
           'Git is not installed on your system. Please install it with:\n\n' +
           '  Arch/Manjaro:  sudo pacman -S git\n' +
@@ -169,7 +144,7 @@ export default function GitInstaller({ onReady }) {
     };
   }, []);
 
-  // Windows-only silent install path
+  /** Installs Git with a PowerShell script, following its progress. */
   const handleInstallWindows = async () => {
     setState(STATES.INSTALLING);
     setProgress(5);
@@ -262,7 +237,6 @@ try {
     setErrorMessage('');
     setProgress(0);
     setState(STATES.CHECKING);
-    // Re-trigger the check
     checkGitInstalled().then(found => {
       if (found) {
         localStorage.setItem(STORAGE_KEY, 'true');

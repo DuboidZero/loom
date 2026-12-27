@@ -57,6 +57,11 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r server/requirements.txt
 
+      - name: Test backend
+        run: |
+          pip install -r server/requirements-dev.txt
+          python -m pytest server/tests
+
       - name: Install Node dependencies
         working-directory: client
         run: npm ci

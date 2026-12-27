@@ -1,3 +1,5 @@
+// Copies the packed backend to where Tauri looks for it. Tauri wants the platform
+// in the file name.
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -26,7 +28,7 @@ if (os.platform() === 'win32') {
 console.log(`Copying backend binary from ${src} to ${dest}...`);
 try {
   fs.copyFileSync(src, dest);
-  fs.chmodSync(dest, 0o755); // Ensure it's executable
+  fs.chmodSync(dest, 0o755);
   console.log('Copy complete.');
 } catch (e) {
   console.error(`Failed to copy sidecar binary: ${e.message}`);

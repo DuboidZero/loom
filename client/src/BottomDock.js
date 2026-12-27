@@ -1,29 +1,35 @@
 import React, { useRef, useEffect, useCallback } from 'react';
-import Editor from '@monaco-editor/react';
+import Editor, { loader } from '@monaco-editor/react';
 import ReactMarkdown from 'react-markdown';
+import OllamaNotice from './OllamaNotice';
+import { syntaxOf } from './nodeTypes';
 import remarkGfm from 'remark-gfm';
 
-// ---------------------------------------------------------------------------
-// Paste intelligence helpers
-// ---------------------------------------------------------------------------
+// Use the copy that ships with Loom (scripts/copy-editor.js), not a CDN
+loader.config({ paths: { vs: `${window.location.origin}/monaco/vs` } });
+
+// Closing the source viewer cancels what it was still doing, and nothing in
+// Monaco catches that. It is not an error, but would be reported as one.
+window.addEventListener('unhandledrejection', (e) => {
+  if (e.reason?.name === 'Canceled' && e.reason?.message === 'Canceled') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+}, true);
 
 /**
- * Returns true if `text` looks like it was copied from a code editor:
- * - 3+ lines with at least 2 indented lines, OR
- * - matches common language keywords / syntax patterns.
- * Single-line snippets are intentionally excluded so backtick spans feel
- * natural for short things like `myVar`.
+ * True if pasted text looks like code: two or more lines, of which two are
+ * indented or one looks like a statement. A single line never counts, so names
+ * can be pasted into a sentence.
  */
 function looksLikeCode(text) {
-  if (!text || !text.includes('\n')) return false;  // single line → skip
+  if (!text || !text.includes('\n')) return false;
   const lines = text.split('\n').filter(l => l.trim());
   if (lines.length < 2) return false;
 
-  // Two or more lines that start with whitespace → almost certainly indented code
   const indented = lines.filter(l => /^[ \t]+\S/.test(l));
   if (indented.length >= 2) return true;
 
-  // Language-specific structural patterns (multi-line match)
   const CODE_PATTERNS = [
     /^\s*(def |async def |class |import |from .+ import)/m,  // Python
     /^\s*(function |const |let |var |class |import |export |=>)/m, // JS/TS
@@ -38,33 +44,16 @@ function looksLikeCode(text) {
   return CODE_PATTERNS.some(p => p.test(text));
 }
 
-/** EXT → Monaco/Markdown language identifier */
-const EXT_TO_LANG = {
-  py: 'python', js: 'javascript', jsx: 'javascript',
-  ts: 'typescript', tsx: 'typescript', rs: 'rust',
-  go: 'go', java: 'java', cs: 'csharp', cpp: 'cpp',
-  cc: 'cpp', c: 'c', h: 'c', hpp: 'cpp',
-  rb: 'ruby', php: 'php', sh: 'bash', bash: 'bash',
-  lua: 'lua', r: 'r', kt: 'kotlin', swift: 'swift',
-  ex: 'elixir', exs: 'elixir', zig: 'zig',
-};
-
 /**
- * Best-effort language detection for a pasted block.
- * Priority:
- *  1. Selected node's file extension (Loom already knows what file we're in)
- *  2. Content pattern matching
- *  3. Empty string (plain code block, renderer will guess)
+ * The likely language of pasted code: that of the selected node's file, or else
+ * a guess from the code itself. Empty if there is nothing to go by.
  */
 function detectPastedLanguage(text, selected) {
-  // 1. Use the currently focused node's extension
   if (selected) {
     const idPart = selected.id?.split(':')[1] || selected.label || '';
-    const ext = idPart.split('.').pop()?.toLowerCase();
-    if (ext && EXT_TO_LANG[ext]) return EXT_TO_LANG[ext];
+    if (syntaxOf(idPart)) return syntaxOf(idPart);
   }
 
-  // 2. Content-based heuristics
   if (/^\s*(def |async def |class .+:|from .+ import|import \w)/m.test(text)) return 'python';
   if (/^\s*(fn |pub fn |use |impl |struct |enum )/m.test(text))               return 'rust';
   if (/^\s*(func |package main|import \()/m.test(text))                       return 'go';
@@ -74,12 +63,10 @@ function detectPastedLanguage(text, selected) {
   if (/^\s*(sub |my \$|use strict)/m.test(text))                              return 'perl';
   if (/^\s*(def .+|end$|require ['"]\w)/m.test(text))                            return 'ruby';
 
-  return '';  // unknown — plain code block
+  return '';
 }
 
-// BUG-7: v8-compatible code component — checks node.type instead of the
-// deprecated `inline` boolean prop which gets passed to the DOM and causes
-// React warnings.
+/** Code in an answer: a block if it spans several lines, otherwise inline. */
 function MarkdownCode({ node, children, className, ...props }) {
   const isBlock = node?.type === 'code' || String(children).includes('\n');
   if (isBlock) {
@@ -112,21 +99,13 @@ function MarkdownCode({ node, children, className, ...props }) {
 }
 
 /**
- * Strip LaTeX-style math notation from AI output.
- * The model often wraps variable names and indices in $...$ which renders as
- * raw dollar signs in react-markdown (no math plugin loaded).
- *
- * Rules applied in order:
- *   1. $$...$$  (block math)  → fenced code block
- *   2. $...$    (inline math) → backtick span
- *   3. Lone \$ escape → literal $
+ * Turns LaTeX math into code. The model likes to write names as $name$, which
+ * the chat would show with the dollar signs.
  */
 function deLatex(text) {
   if (!text || !text.includes('$')) return text;
-  // Block math: $$...$$  (possibly multi-line) → ```\n...\n```
   text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_, inner) => '```\n' + inner.trim() + '\n```');
-  // Inline math: $...$ — only match when content is non-empty and has no newline
-  // Avoids eating lone $ signs (e.g. shell variables, prices)
+  // Within one line only, which leaves most single dollar signs alone
   text = text.replace(/\$([^$\n]+?)\$/g, '`$1`');
   return text;
 }
@@ -140,7 +119,6 @@ const MD_COMPONENTS = {
   h2: ({ children }) => <h2 style={{ fontSize: '13px', fontWeight: 700, margin: '12px 0 4px 0', color: 'var(--accent-primary)' }}>{children}</h2>,
   h3: ({ children }) => <h3 style={{ fontSize: '12px', fontWeight: 600, margin: '8px 0 4px 0', color: 'var(--text-primary)' }}>{children}</h3>,
   strong: ({ children }) => <strong style={{ color: 'var(--text-primary)', fontWeight: 600 }}>{children}</strong>,
-  // GFM table components
   table: ({ children }) => (
     <div style={{ overflowX: 'auto', margin: '8px 0' }}>
       <table style={{
@@ -174,6 +152,7 @@ const MD_COMPONENTS = {
   ),
 };
 
+/** The panel below the graph, with the source viewer and the AI chat. */
 export default function BottomDock({
   dockOpen, dockHeight, dockTab, setDockTab,
   setDockOpen,
@@ -181,6 +160,7 @@ export default function BottomDock({
   chatMessages, setChatMessages,
   chatInput, setChatInput,
   chatLoading, sendChatMessage,
+  ollamaNotice, onStartOllama, onDismissOllamaNotice,
   chatContextNode, setChatContextNode,
   selected,
   startDockResize,
@@ -188,8 +168,8 @@ export default function BottomDock({
   const chatEndRef = useRef(null);
   const textareaRef = useRef(null);
 
-  // Grow the textarea to fit content — collapses first so scrollHeight is accurate.
-  // Capped at 180px (~9 lines), then it scrolls.
+  // Fits the input to its text, up to 180px. It has to shrink first, or
+  // scrollHeight never gets smaller.
   const autoResize = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -199,10 +179,7 @@ export default function BottomDock({
 
   useEffect(() => { autoResize(); }, [chatInput, autoResize]);
 
-  /**
-   * Smart paste — code-like content is auto-wrapped in a fenced block.
-   * Plain text passes through untouched.
-   */
+  /** Puts pasted code into a Markdown code block. Other text is left alone. */
   const handlePaste = useCallback((e) => {
     const text = e.clipboardData.getData('text/plain');
     if (!text || !looksLikeCode(text)) return;
@@ -233,19 +210,24 @@ export default function BottomDock({
   }, [chatInput, selected, setChatInput, autoResize]);
 
 
-  // Auto-scroll chat when new messages arrive
   useEffect(() => {
     if (chatEndRef.current && dockTab === 'chat') {
       chatEndRef.current.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [chatMessages, dockTab]);
+  }, [chatMessages, dockTab, ollamaNotice]);
 
-  // Context switched = the node we sent last message about differs from currently selected
+  // Another node was selected since the last question
   const didContextSwitch =
     chatMessages.length > 0 &&
     chatContextNode &&
     selected &&
     chatContextNode.id !== selected.id;
+
+  /** Opens a tab, or closes the dock if that tab is open already. */
+  const toggleTab = (tab) => {
+    if (tab === dockTab) setDockOpen(false);
+    else setDockTab(tab);
+  };
 
   if (!dockOpen) return null;
 
@@ -260,13 +242,13 @@ export default function BottomDock({
       <div className="dock-tab-bar">
         <button
           className={`dock-tab-btn ${dockTab === 'source' ? 'active' : ''}`}
-          onClick={() => setDockTab('source')}
+          onClick={() => toggleTab('source')}
         >
           ◫ SOURCE
         </button>
         <button
           className={`dock-tab-btn ${dockTab === 'chat' ? 'active' : ''}`}
-          onClick={() => setDockTab('chat')}
+          onClick={() => toggleTab('chat')}
         >
           ✦ AI ASSISTANT
         </button>
@@ -281,7 +263,7 @@ export default function BottomDock({
       </div>
 
       <div className="dock-content">
-        {/* ── SOURCE TAB ─────────────────────────────────────────────── */}
+        {/* Source */}
         {dockTab === 'source' ? (
           openDocument ? (
             <Editor
@@ -317,9 +299,8 @@ export default function BottomDock({
             </div>
           )
         ) : (
-          /* ── AI CHAT TAB ─────────────────────────────────────────────── */
+          /* AI chat */
           <div className="chat-container">
-            {/* BUG-8: Context switch banner with action buttons */}
             {didContextSwitch && (
               <div className="chat-banner">
                 <span>
@@ -400,8 +381,7 @@ export default function BottomDock({
                 chatMessages.map((msg, i) => (
                   <div key={i} className={`chat-message ${msg.role}`}>
                     <div className="chat-bubble">
-                      {/* User messages also render through ReactMarkdown — 
-                          users are intentionally typing markdown in the textarea. */}
+                      {/* Questions can contain Markdown too, such as pasted code */}
                       {msg.role === 'user' ? (
                         <div style={{ whiteSpace: 'pre-wrap' }}>
                           <ReactMarkdown components={MD_COMPONENTS} remarkPlugins={[remarkGfm]}>
@@ -426,6 +406,9 @@ export default function BottomDock({
                     </span>
                   </div>
                 </div>
+              )}
+              {ollamaNotice && (
+                <OllamaNotice status={ollamaNotice.status} onStart={onStartOllama} onDismiss={onDismissOllamaNotice} />
               )}
               <div ref={chatEndRef} />
             </div>

@@ -11,6 +11,9 @@
 # production
 /build
 
+# copied from node_modules by scripts/copy-editor.js
+/public/monaco
+
 # misc
 .DS_Store
 .env.local

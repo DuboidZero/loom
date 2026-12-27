@@ -1,7 +1,5 @@
-/* ============================================
-   LOOM - Developer Tool UI Theme
-   Professional code visualization interface
-   ============================================ */
+/* Styles of the whole interface. Colors, fonts and spacing are variables, all
+   set at the top. */
 
 /* === Design Tokens === */
 :root {
@@ -399,7 +397,7 @@ canvas {
 
 .app-canvas-area {
   flex: 1;
-  min-height: 0;  /* critical: allows flex child to shrink below content height */
+  min-height: 0;  /* lets it get smaller than its content, so that it scrolls */
   position: relative;
   overflow: hidden;
 }
@@ -641,7 +639,7 @@ canvas {
   display: flex;
   flex: 1;
   overflow: hidden;
-  margin-top: 30px;  /* height of top-menubar */
+  margin-top: 30px;  /* below the menu bar */
 }
 
 .app-canvas-area {
@@ -900,14 +898,6 @@ canvas {
   color: #ccc;
 }
 
-.tree-row--class {
-  color: #4EC9B0;
-}
-
-.tree-row--symbol {
-  color: #ccc;
-}
-
 .tree-chevron {
   width: 16px;
   display: flex;
@@ -932,22 +922,6 @@ canvas {
   line-height: 22px;
 }
 
-.tree-label--function {
-  color: #DCDCAA;
-}
-
-.tree-label--class {
-  color: #4EC9B0;
-}
-
-.tree-label--interface {
-  color: #C792EA;
-}
-
-.tree-label--struct {
-  color: #56B6C2;
-}
-
 .tree-badge {
   font-size: 10px;
   color: #666;
@@ -967,7 +941,7 @@ canvas {
   justify-content: center;
   background: #1e1e1e;
   overflow: hidden;
-  min-height: calc(100vh - 30px); /* 30px = top menubar height */
+  min-height: calc(100vh - 30px); /* without the menu bar */
   width: 100%;
 }
 
@@ -1332,7 +1306,7 @@ canvas {
   flex-shrink: 0;
   background: transparent;
   transition: background var(--transition-fast);
-  z-index: 10; /* Make sure it stays on top */
+  z-index: 10;
 }
 
 .dock-resize-handle:hover {
@@ -1402,7 +1376,7 @@ canvas {
   align-items: center;
   justify-content: space-between;
   padding: 0 12px;
-  background: #1e1e1e; /* Match monaco vs-dark slightly */
+  background: #1e1e1e; /* same as the editor */
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
@@ -1474,7 +1448,7 @@ canvas {
 }
 
 .chat-message.user .chat-bubble {
-  background: #2b3a42; /* subtle blue/grey tint */
+  background: #2b3a42;
   border: 1px solid #374b55;
   color: #e8e8ea;
 }
@@ -1483,11 +1457,11 @@ canvas {
   background: var(--bg-secondary);
   border: 1px solid var(--border-subtle);
   color: var(--text-primary);
-  width: 100%; /* For markdown blocks */
+  width: 100%;
 }
 
 /* Fix markdown spacing inside bubbles */
-.chat-message.assistant .chat-bubble p:last-child { margin-bottom: 0; }
+.chat-bubble p:last-child { margin-bottom: 0 !important; } /* over the inline paragraph margin */
 .chat-message.assistant .chat-bubble p:first-child { margin-top: 0; }
 .chat-message.assistant .chat-bubble pre { 
   background: var(--bg-primary);
@@ -1527,7 +1501,6 @@ canvas {
   outline: none;
   transition: border-color var(--transition-fast),
               box-shadow var(--transition-fast);
-  /* Smooth height transitions when content is added/removed */
   transition: border-color var(--transition-fast), height 80ms ease;
 }
 
@@ -1591,6 +1564,17 @@ canvas {
   font-family: var(--font-mono);
   cursor: pointer;
   transition: all var(--transition-fast);
+}
+
+.chat-notice-actions {
+  display: flex;
+  gap: var(--space-sm);
+  margin-top: var(--space-md);
+}
+
+.chat-notice-steps {
+  margin: var(--space-sm) 0 0;
+  padding-left: var(--space-xl);
 }
 
 .chat-suggestion-btn:hover {

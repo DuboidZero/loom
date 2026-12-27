@@ -1,0 +1,63 @@
+import { useState } from 'react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import Sidebar from './Sidebar';
+import { HIDDEN_BY_DEFAULT } from './nodeTypes';
+
+const node = (id, type, label, parent) => ({ id, type, label, parent });
+const nodes = [
+  node('file:a.py', 'file', 'a.py'),
+  node('class:a.py:A', 'class', 'A', 'file:a.py'),
+  node('method:a.py:A.save', 'method', 'save', 'class:a.py:A'),
+  node('class:a.py:B', 'class', 'B', 'file:a.py'),
+  node('method:a.py:B.save', 'method', 'save', 'class:a.py:B'),
+  node('constant:a.py:LIMIT', 'constant', 'LIMIT', 'file:a.py'),
+];
+
+function Harness({ onSelect = () => {} }) {
+  const [langs, setLangs] = useState(new Set());
+  const [types, setTypes] = useState(new Set(HIDDEN_BY_DEFAULT));
+  const [lines, setLines] = useState(true);
+  return <Sidebar showRelationships={lines} onShowRelationshipsChange={setLines} nodes={nodes} onNodeSelect={onSelect} hiddenLangs={langs} onHiddenLangsChange={setLangs}
+    hiddenTypes={types} onHiddenTypesChange={setTypes} />;
+}
+
+test('methods nest under their own class', () => {
+  const onSelect = jest.fn();
+  render(<Harness onSelect={onSelect} />);
+  fireEvent.click(screen.getByText('a.py'));
+  expect(screen.queryByText('save')).toBeNull();
+  fireEvent.click(screen.getByText('B'));
+  fireEvent.click(screen.getByText('save'));
+  expect(onSelect).toHaveBeenLastCalledWith(nodes[4]);
+});
+
+test('constants stay hidden until their box is ticked, and only present types are listed', () => {
+  render(<Harness />);
+  fireEvent.click(screen.getByText('a.py'));
+  expect(screen.queryByText('LIMIT')).toBeNull();
+  fireEvent.click(screen.getByTitle('Filter'));
+  expect(screen.queryByText('MACROS')).toBeNull();
+  const box = screen.getByLabelText('CONSTANTS');
+  expect(box).not.toBeChecked();
+  fireEvent.click(box);
+  expect(screen.getByText('LIMIT')).toBeInTheDocument();
+});
+
+test('search finds nested symbols', () => {
+  render(<Harness />);
+  fireEvent.change(screen.getByPlaceholderText('Search'), { target: { value: 'SAVE' } });
+  expect(screen.getByText('a.py')).toBeInTheDocument();
+  fireEvent.change(screen.getByPlaceholderText('Search'), { target: { value: 'nothing' } });
+  expect(screen.queryByText('a.py')).toBeNull();
+});
+
+test('relationships can be turned off and count as a filter', () => {
+  const { container } = render(<Harness />);
+  fireEvent.click(screen.getByTitle('Filter'));
+  const badge = () => container.querySelector('.sidebar-filter-badge').textContent;
+  expect(screen.getByLabelText('RELATIONSHIPS')).toBeChecked();
+  expect(badge()).toBe('1'); // constants start hidden
+  fireEvent.click(screen.getByLabelText('RELATIONSHIPS'));
+  expect(screen.getByLabelText('RELATIONSHIPS')).not.toBeChecked();
+  expect(badge()).toBe('2');
+});

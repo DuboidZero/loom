@@ -1,6 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import sys
+sys.path.insert(0, SPECPATH)
+from parsing.languages import LANGUAGES
+
 block_cipher = None
+
+# Grammars are imported by name at runtime, so PyInstaller cannot see them
+GRAMMARS = sorted({spec.module for spec in LANGUAGES.values()})
 
 a = Analysis(
     ['main.py'],
@@ -30,7 +37,8 @@ a = Analysis(
             'requests',
             'multiprocessing',
             'multiprocessing.spawn',
-            'ahocorasick',
+            'tree_sitter',
+            *GRAMMARS,
     ],
     hookspath=[],
     hooksconfig={},
@@ -63,4 +71,4 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements=None,
-)
+)
