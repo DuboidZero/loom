@@ -225,6 +225,12 @@ export default function BottomDock({
     selected &&
     chatContextNode.id !== selected.id;
 
+  /** Opens a tab, or closes the dock if that tab is open already. */
+  const toggleTab = (tab) => {
+    if (tab === dockTab) setDockOpen(false);
+    else setDockTab(tab);
+  };
+
   if (!dockOpen) return null;
 
   return (
@@ -238,13 +244,13 @@ export default function BottomDock({
       <div className="dock-tab-bar">
         <button
           className={`dock-tab-btn ${dockTab === 'source' ? 'active' : ''}`}
-          onClick={() => setDockTab('source')}
+          onClick={() => toggleTab('source')}
         >
           ◫ SOURCE
         </button>
         <button
           className={`dock-tab-btn ${dockTab === 'chat' ? 'active' : ''}`}
-          onClick={() => setDockTab('chat')}
+          onClick={() => toggleTab('chat')}
         >
           ✦ AI ASSISTANT
         </button>

@@ -303,14 +303,15 @@ function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, doc
  * welcome screen or the open repository. Holds the state that the sidebar, the
  * graphs, the inspectors and the bottom dock share.
  *
- * `view` is 'map' (main graph), 'callers' (call graph of one function, in either
- * direction), 'settings' or 'about'.
+ * `view` is 'map' (main graph) or 'callers' (call graph of one function, in
+ * either direction). `dialog` is what covers it: 'settings', 'about' or null.
  */
 export default function App() {
   const [gitReady, setGitReady] = useState(false);
   const [ollamaReady, setOllamaReady] = useState(false);
 
   const [view, setView] = useState("map");
+  const [dialog, setDialog] = useState(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [leftWidth, setLeftWidth]   = useState(260);
   const [rightWidth, setRightWidth] = useState(360);
@@ -469,6 +470,21 @@ export default function App() {
     setDockTab('source');
     setDockOpen(true);
   }, [repoPath]);
+
+  // The buttons and shortcuts for the dock close it again if it already shows
+  // what they are for
+  const showsSource = dockOpen && dockTab === 'source' && !!selected && openDocument?.node.id === selected.id;
+  const showsChat = dockOpen && dockTab === 'chat';
+
+  const toggleSource = useCallback(() => {
+    if (showsSource) setDockOpen(false);
+    else openSource(selected);
+  }, [showsSource, openSource, selected]);
+
+  const toggleChat = useCallback(() => {
+    if (!showsChat) setDockTab('chat');
+    setDockOpen(!showsChat);
+  }, [showsChat]);
 
   /** What the AI is told about the selection. ChatRequest in server/main.py. */
   const buildChatContext = useCallback(() => {
@@ -644,6 +660,10 @@ export default function App() {
         if (e.key === 'Escape') e.target.blur();
         return;
       }
+      if (dialog) {
+        if (e.key === 'Escape') setDialog(null);
+        return;
+      }
 
       const key = e.key.toLowerCase();
 
@@ -660,13 +680,12 @@ export default function App() {
         }
         if (key === '1') {
           e.preventDefault();
-          if (selected) openSource(selected);
+          toggleSource();
           return;
         }
         if (key === '2') {
           e.preventDefault();
-          setDockTab('chat');
-          setDockOpen(true);
+          toggleChat();
           return;
         }
       }
@@ -738,7 +757,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     keybinds, view, selected, inspectorNode, nodes, 
-    openMenu, dockOpen, inspectorCollapsed, openSource
+    openMenu, dialog, dockOpen, inspectorCollapsed, toggleSource, toggleChat
   ]);
 
   /** Sends the settings to the backend, which keeps them until Loom closes. */
@@ -1339,8 +1358,8 @@ export default function App() {
         setFilterState={setFilterState}
         onExportJSON={exportJSON}
         onExportSVG={exportSVG}
-        onOpenSettings={() => setView('settings')}
-        onOpenAbout={() => setView('about')}
+        onOpenSettings={() => setDialog('settings')}
+        onOpenAbout={() => setDialog('about')}
         nodes={nodes}
         selectedNodes={selectedNodes}
         loading={loading}
@@ -1395,12 +1414,12 @@ export default function App() {
           )}
 
           {/* Settings and About */}
-          {view === "settings" && (
-            <div style={styles.overlay} onClick={() => setView("map")}>
+          {dialog === "settings" && (
+            <div style={styles.overlay} onClick={() => setDialog(null)}>
               <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
                 <div style={styles.modalHeader}>
                   <span style={styles.modalTitle}>SYSTEM CONFIGURATION</span>
-                  <button style={styles.closeBtn} onClick={() => setView("map")}>✕</button>
+                  <button style={styles.closeBtn} onClick={() => setDialog(null)}>✕</button>
                 </div>
 
                 <div style={styles.modalBody}>
@@ -1513,12 +1532,12 @@ export default function App() {
             </div>
           )}
 
-          {view === "about" && (
-            <div style={styles.overlay} onClick={() => setView("map")}>
+          {dialog === "about" && (
+            <div style={styles.overlay} onClick={() => setDialog(null)}>
               <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
                 <div style={styles.modalHeader}>
                   <span style={styles.modalTitle}>ABOUT LOOM</span>
-                  <button style={styles.closeBtn} onClick={() => setView("map")}>✕</button>
+                  <button style={styles.closeBtn} onClick={() => setDialog(null)}>✕</button>
                 </div>
 
                 <div style={styles.modalBody}>
@@ -1656,9 +1675,10 @@ export default function App() {
                       <div style={{ ...styles.inspectorSection, display: 'flex', gap: 'var(--space-sm)', marginTop: 'var(--space-xs)' }}>
                         <button
                           style={{ ...styles.btnPrimary, flex: 1, padding: 'var(--space-sm)', fontSize: '11px' }}
-                          onClick={() => openSource(selected)}
+                          onClick={toggleSource}
+                          aria-pressed={showsSource}
                         >
-                          ◫ View Source
+                          ◫ {showsSource ? 'Hide Source' : 'View Source'}
                         </button>
                         {/* Files are too large for the model */}
                         {isSymbol(selected) && (
@@ -1672,12 +1692,10 @@ export default function App() {
                               border: '1px solid var(--accent-primary)',
                               color: 'var(--accent-primary)',
                             }}
-                            onClick={() => {
-                              setDockTab('chat');
-                              setDockOpen(true);
-                            }}
+                            onClick={toggleChat}
+                            aria-pressed={showsChat}
                           >
-                            ✦ Ask AI
+                            ✦ {showsChat ? 'Hide AI' : 'Ask AI'}
                           </button>
                         )}
                       </div>
@@ -2252,13 +2270,10 @@ const styles = {
   },
 
   overlay: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    width: '100vw',
-    height: '100vh',
+    position: 'fixed',  // over the whole window, not just the graph
+    inset: 0,
     background: 'rgba(10, 10, 11, 0.92)',
-    zIndex: 1000,
+    zIndex: 5000,
     display: 'flex',
     justifyContent: 'center',
     alignItems: 'center',

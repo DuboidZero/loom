@@ -90,7 +90,7 @@ function TreeItem({ node, depth, ...shared }) {
         className={`tree-row${isFile ? ' tree-row--file' : ''}${isSelected ? ' tree-row--active' : ''}`}
         style={{ paddingLeft: 8 + depth * 12 }}
         onClick={() => {
-          if (isSelected && expanded) {
+          if (isSelected && (expanded || children.length === 0)) {
             // A second click closes and deselects it
             setExpanded(false);
             onNodeSelect(null);
