@@ -7,7 +7,7 @@ import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { API } from './api';
 import { applyFilters, DEFAULT_FILTER_STATE } from "./filters";
 import { createLayout, layoutCallGraph, uniqueNodes } from "./graphData";
-import { HIDDEN_BY_DEFAULT, LANGUAGES, NODE_TYPES, extensionOf, isCallable, isSymbol } from "./nodeTypes";
+import { HIDDEN_BY_DEFAULT, LANGUAGES, NODE_TYPES, extensionOf, isCallable, isSymbol, syntaxOf } from "./nodeTypes";
 import OllamaInstaller, { checkOllamaInstalled } from './OllamaInstaller';
 import GitInstaller from './GitInstaller';
 import WelcomeScreen, { saveRecentWorkspace } from './WelcomeScreen';
@@ -33,6 +33,11 @@ function isGithubRepositoryUrl(value) {
   } catch {
     return false;
   }
+}
+
+/** Makes a name such as `operator<` safe to put in an SVG file. */
+function escapeXml(text) {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 /** The menu bar along the top, with the dialog for cloning from GitHub. */
@@ -67,6 +72,18 @@ function TopMenuBar({
       return () => document.removeEventListener('click', handler);
     }
   }, [openMenu, closeAll]);
+
+  // Before the other shortcuts, so that Escape closes this and nothing else
+  useEffect(() => {
+    if (!githubModalOpen) return;
+    const handler = (e) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      setGithubModalOpen(false);
+    };
+    window.addEventListener('keydown', handler, true);
+    return () => window.removeEventListener('keydown', handler, true);
+  }, [githubModalOpen]);
 
   return (
     <>
@@ -438,15 +455,8 @@ export default function App() {
   /** Shows the source of a node in the dock. */
   const openSource = useCallback(async (node) => {
     if (!node) return;
-    let language = 'javascript';
-    if (isSymbol(node)) {
-      const ext = node.id.split(':')[1]?.split('.').pop() || '';
-      language = ext === 'py' ? 'python' : ext === 'ts' || ext === 'tsx' ? 'typescript' : 'javascript';
-    } else if (node.type === 'file') {
-      const ext = node.label.split('.').pop();
-      language = ext === 'py' ? 'python' : ext === 'ts' || ext === 'tsx' ? 'typescript' : 'javascript';
-    }
-    
+    const language = syntaxOf(isSymbol(node) ? node.id.split(':')[1] : node.label) || 'plaintext';
+
     let code = node.code;
     if (!code) {
       const isGithub = isGithubRepositoryUrl(repoPath);
@@ -1044,7 +1054,7 @@ export default function App() {
 `;
         svgContent += `  <circle cx="${x}" cy="${y}" r="${r}" fill="${color}" class="node"/>
 `;
-        svgContent += `  <text class="label" x="${x}" y="${y - r - 8}" text-anchor="middle">${n.name || n.label}</text>
+        svgContent += `  <text class="label" x="${x}" y="${y - r - 8}" text-anchor="middle">${escapeXml(n.name || n.label)}</text>
 `;
       });
 
@@ -1839,10 +1849,10 @@ export default function App() {
 
                   const visibleNodes = filteredNodes;
 
-                  const toggleSCC = (sccId, memberCount) => {
-                    if (memberCount > 10) {
-                      if (!window.confirm(`This cycle has ${memberCount} functions. Show all?`)) return;
-                    }
+                  const toggleSCC = async (sccId, memberCount) => {
+                    // In the desktop app, confirm() answers with a promise
+                    if (memberCount > 10 && !expandedSCCs.has(sccId)
+                      && !(await window.confirm(`This cycle has ${memberCount} functions. Show all?`))) return;
                     setExpandedSCCs(prev => {
                       const next = new Set(prev);
                       if (next.has(sccId)) next.delete(sccId);

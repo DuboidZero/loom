@@ -2,10 +2,20 @@ import React, { useRef, useEffect, useCallback } from 'react';
 import Editor, { loader } from '@monaco-editor/react';
 import ReactMarkdown from 'react-markdown';
 import OllamaNotice from './OllamaNotice';
+import { syntaxOf } from './nodeTypes';
 import remarkGfm from 'remark-gfm';
 
 // Use the copy that ships with Loom (scripts/copy-editor.js), not a CDN
 loader.config({ paths: { vs: `${window.location.origin}/monaco/vs` } });
+
+// Closing the source viewer cancels what it was still doing, and nothing in
+// Monaco catches that. It is not an error, but would be reported as one.
+window.addEventListener('unhandledrejection', (e) => {
+  if (e.reason?.name === 'Canceled' && e.reason?.message === 'Canceled') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+}, true);
 
 /**
  * True if pasted text looks like code: two or more lines, of which two are
@@ -34,17 +44,6 @@ function looksLikeCode(text) {
   return CODE_PATTERNS.some(p => p.test(text));
 }
 
-/** File extension -> language name in Markdown code blocks */
-const EXT_TO_LANG = {
-  py: 'python', js: 'javascript', jsx: 'javascript',
-  ts: 'typescript', tsx: 'typescript', rs: 'rust',
-  go: 'go', java: 'java', cs: 'csharp', cpp: 'cpp',
-  cc: 'cpp', c: 'c', h: 'c', hpp: 'cpp',
-  rb: 'ruby', php: 'php', sh: 'bash', bash: 'bash',
-  lua: 'lua', r: 'r', kt: 'kotlin', swift: 'swift',
-  ex: 'elixir', exs: 'elixir', zig: 'zig',
-};
-
 /**
  * The likely language of pasted code: that of the selected node's file, or else
  * a guess from the code itself. Empty if there is nothing to go by.
@@ -52,8 +51,7 @@ const EXT_TO_LANG = {
 function detectPastedLanguage(text, selected) {
   if (selected) {
     const idPart = selected.id?.split(':')[1] || selected.label || '';
-    const ext = idPart.split('.').pop()?.toLowerCase();
-    if (ext && EXT_TO_LANG[ext]) return EXT_TO_LANG[ext];
+    if (syntaxOf(idPart)) return syntaxOf(idPart);
   }
 
   if (/^\s*(def |async def |class .+:|from .+ import|import \w)/m.test(text)) return 'python';

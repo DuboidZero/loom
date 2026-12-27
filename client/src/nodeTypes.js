@@ -73,3 +73,17 @@ export const LANGUAGES = {
 };
 
 export const extensionOf = (name) => name.split('.').pop().toLowerCase();
+
+const SYNTAX = {
+  py: 'python', ipynb: 'python',
+  js: 'javascript', jsx: 'javascript', ts: 'typescript', tsx: 'typescript',
+  c: 'c', h: 'c', cpp: 'cpp', hpp: 'cpp',
+  java: 'java', cs: 'csharp', rs: 'rust', go: 'go',
+  scala: 'scala', kt: 'kotlin', kts: 'kotlin',
+  rb: 'ruby', php: 'php', lua: 'lua', pl: 'perl', pm: 'perl', r: 'r',
+  sh: 'shell', bash: 'shell', swift: 'swift', dart: 'dart',
+  ex: 'elixir', exs: 'elixir', zig: 'zig',
+};
+
+/** Name of a file's language in the source viewer and in Markdown, if known. */
+export const syntaxOf = (name) => SYNTAX[extensionOf(name)];

@@ -611,6 +611,8 @@ async def map_repo(path: str):
     safe_path = _resolve_repo_path(path)
     if safe_path is None:
         return {"error": _PATH_NOT_ALLOWED}
+    if not os.path.isdir(safe_path):
+        return {"error": f"Folder not found: {path}"}
     call_graph = {}
     reverse_call_graph = {}
     local_all_nodes = []
@@ -1595,7 +1597,8 @@ class ExportRequest(BaseModel):
 async def export_graph(req: ExportRequest = None):
     """
     The open graph as JSON for other tools: every symbol, and the calls between
-    them. With `node_ids`, only those nodes and the calls among them.
+    them. With `node_ids`, only those nodes and the calls among them. A file
+    stands for everything declared in it.
     """
     if not all_nodes:
         return {"error": "No graph loaded. Scan a repository first."}
@@ -1617,6 +1620,8 @@ async def export_graph(req: ExportRequest = None):
     node_ids_filter = set(req.node_ids) if req and req.node_ids else None
     
     if node_ids_filter:
+        files = {i.split(":", 1)[1] for i in node_ids_filter if i.startswith("file:")}
+        node_ids_filter |= {n["id"] for n in all_nodes if n["id"].split(":", 2)[1:2] and n["id"].split(":", 2)[1] in files}
         export_nodes = [n for n in all_nodes if n["id"] in node_ids_filter]
         export_edges = [l for l in all_links if l.get("type") == "call" 
                         and l["source"] in node_ids_filter and l["target"] in node_ids_filter]
