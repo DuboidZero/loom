@@ -92,9 +92,12 @@ pub fn run() {
         .setup(|app| {
             app.manage(OllamaState(Mutex::new(None)));
 
-            let sidecar_command = app.shell().sidecar("loom-backend").unwrap();
-            let (_, child) = sidecar_command.spawn().expect("Failed to spawn sidecar");
-            app.manage(SidecarState(Mutex::new(Some(child))));
+            // During development, server/main.py runs on its own (see dev.fish)
+            if !tauri::is_dev() {
+                let sidecar_command = app.shell().sidecar("loom-backend").unwrap();
+                let (_, child) = sidecar_command.spawn().expect("Failed to spawn sidecar");
+                app.manage(SidecarState(Mutex::new(Some(child))));
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

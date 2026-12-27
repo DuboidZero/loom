@@ -221,8 +221,10 @@ cd client && npm install
 # 3. Backend dependencies
 cd ../server && pip install -r requirements.txt
 
-# 4. Dev mode
-cd ../client && npm run tauri dev
+# 4. Dev mode: starts the backend and the window
+cd ..
+./dev.fish   # Linux
+dev.bat      # Windows
 ```
 
 **Produce a distributable:**
