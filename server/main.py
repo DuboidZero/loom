@@ -1,4 +1,4 @@
-import os, re, ast, json, shutil, requests, nbformat, stat, time, sys, hashlib, logging
+import os, re, ast, json, shutil, requests, nbformat, stat, time, sys, hashlib, logging, threading
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 import git 
@@ -75,6 +75,9 @@ def _save_cache(repo_path: str, fingerprint: str,
         print(f"Loom: Cache save failed: {e}")
 
 app = FastAPI()
+# Also in client/src/api.js and client/src-tauri/src/lib.rs. Not 8000: many dev
+# servers use that, and so do leftover backends of Loom 5.1.1 and older.
+PORT = 17845
 # Only the Loom window may call this server. Browsers attach an Origin header
 # that web pages cannot forge, so any other website is turned away.
 ALLOWED_ORIGINS = [
@@ -1976,8 +1979,33 @@ async def export_graph(req: ExportRequest = None):
         "edges": formatted_edges
     }
 
+@app.post("/shutdown")
+def shutdown(parent: int):
+    """
+    Stops the backend when its window closes. The packaged backend runs as a
+    child of a small launcher, and killing the launcher alone would leave this
+    process behind, holding the port. `parent` is the launcher's process ID, so
+    a second Loom window cannot stop the backend of the first.
+    """
+    if parent != os.getppid():
+        return {"status": "not yours"}
+    threading.Timer(0.1, os._exit, (0,)).start()
+    return {"status": "ok"}
+
+def _exit_with_window() -> None:
+    """Also stops if the window crashes: its end of our input then closes."""
+    try:
+        if stat.S_ISFIFO(os.fstat(0).st_mode):
+            while os.read(0, 1024):
+                pass
+            os._exit(0)
+    except OSError:
+        pass
+
 if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()  
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    if getattr(sys, "frozen", False) and os.name == "posix":
+        threading.Thread(target=_exit_with_window, daemon=True).start()
+    uvicorn.run(app, host="127.0.0.1", port=PORT)

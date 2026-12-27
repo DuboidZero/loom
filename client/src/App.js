@@ -1,9 +1,10 @@
-import React, { useMemo, useState, useEffect, useRef, useCallback } from "react";
+import React, { Suspense, useMemo, useState, useEffect, useRef, useCallback } from "react";
 import { Canvas, useThree } from "@react-three/fiber";
 import { CameraControls, Text, PerspectiveCamera, Line, Float, ContactShadows, Billboard, Html } from "@react-three/drei";
 import { invoke } from "@tauri-apps/api/core";
 import { save, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
+import { API } from './api';
 import { applyFilters, DEFAULT_FILTER_STATE } from "./filters";
 import { createLayout, layoutCallGraph, uniqueNodes } from "./graphData";
 import { HIDDEN_BY_DEFAULT, LANGUAGES, NODE_TYPES, extensionOf, isCallable, isSymbol } from "./nodeTypes";
@@ -13,6 +14,7 @@ import WelcomeScreen, { saveRecentWorkspace } from './WelcomeScreen';
 import Sidebar from './Sidebar';
 import ReactMarkdown from 'react-markdown';
 import logo from './logo.png';
+import labelFont from './fonts/NotoSans-Regular.ttf';
 import BottomDock from './BottomDock';
 
 const LAST_WORKSPACE_KEY = 'loom_last_workspace';
@@ -229,7 +231,6 @@ function TopMenuBar({
   );
 }
 
-const API = "http://127.0.0.1:8000";
 
 /**
  * CameraHandler Component
@@ -239,6 +240,27 @@ const API = "http://127.0.0.1:8000";
  * - Resetting view when selection clears
  * - Constraining zoom levels based on graph size
  */
+/**
+ * Text in the 3D scene. It uses a font that ships with Loom: the default one is
+ * downloaded, and the whole interface waits for it, forever when offline.
+ */
+function Label(props) {
+  return <Text font={labelFont} {...props} />;
+}
+
+/** Resolves once the backend answers. It starts together with the window. */
+async function backendReady() {
+  for (let tries = 0; ; tries++) {
+    try {
+      await fetch(`${API}/`);
+      return;
+    } catch (e) {
+      if (tries >= 100) throw new Error('The Loom backend did not start.');
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+  }
+}
+
 /**
  * How far up and back to look down on a flat group of nodes so that it fits,
  * labels included. Sizes are measured from the middle of the group.
@@ -1483,6 +1505,7 @@ export default function App() {
       endpoint = `${API}/map-github?repo_url=${encodeURIComponent(path.trim())}`;
     }
     try {
+      await backendReady();
       const res = await fetch(endpoint);
       const data = await res.json();
       if (scanId !== scanIdRef.current) return;
@@ -1947,6 +1970,7 @@ export default function App() {
 
 
               <Canvas shadows onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); setShowModeMenu(false); setShowExportMenu(false); setShowSettingsMenu(false); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
+                <Suspense fallback={null}>
                 <CameraHandler selected={selected} layout={layoutPositions} reach={graphView.reach} sphereRadius={sphereRadius} focusSignal={cameraFocusSignal} dockOpen={dockOpen} />
                 <PerspectiveCamera makeDefault position={[0, sphereRadius * 2, sphereRadius * 2.8]} fov={35} far={10000} />
                 <ambientLight intensity={0.15} />
@@ -1978,7 +2002,7 @@ export default function App() {
                         />
                       </mesh>
                       <Billboard position={[0, 4, 0]}>
-                        <Text fontSize={0.8 * labelScale} color="#e8e8ea">{n.label}</Text>
+                        <Label fontSize={0.8 * labelScale} color="#e8e8ea">{n.label}</Label>
                       </Billboard>
                     </Float>
                   );
@@ -1994,6 +2018,7 @@ export default function App() {
                   />
                 ))}
                 <ContactShadows position={[0, -40, 0]} opacity={0.3} scale={200} blur={2.5} far={40} />
+                </Suspense>
               </Canvas>
             </>
           )}
@@ -2055,6 +2080,7 @@ export default function App() {
               </div>
 
               <Canvas shadows onPointerMissed={() => { }} style={{ ...styles.canvas, width: `calc(${callGraphWidth})` }}>
+                <Suspense fallback={null}>
                 <CallGraphCamera width={callGraphLayout.width} depth={callGraphLayout.depth} />
                 <PerspectiveCamera makeDefault position={[0, 50, 100]} fov={35} />
                 <ambientLight intensity={0.15} />
@@ -2119,15 +2145,15 @@ export default function App() {
                           />
                         </mesh>
                         <Billboard position={[0, isCenter ? 5.5 : 4, 0]}>
-                          <Text fontSize={0.8} color="#e8e8ea">{node.name}</Text>
+                          <Label fontSize={0.8} color="#e8e8ea">{node.name}</Label>
                         </Billboard>
                         {/* File origin label */}
                         <Billboard position={[0, isCenter ? 4.2 : 2.7, 0]}>
-                          <Text fontSize={0.45} color="#888">{truncatePath(node.fileId)}</Text>
+                          <Label fontSize={0.45} color="#888">{truncatePath(node.fileId)}</Label>
                         </Billboard>
                         {node.isEntryPoint && (
                           <Billboard position={[0, -4, 0]}>
-                            <Text fontSize={0.6} color="#ff4444">ENTRY</Text>
+                            <Label fontSize={0.6} color="#ff4444">ENTRY</Label>
                           </Billboard>
                         )}
                         {inCycle && !node.isEntryPoint && (
@@ -2140,9 +2166,9 @@ export default function App() {
                               <planeGeometry args={[3, 1]} />
                               <meshBasicMaterial transparent opacity={0} />
                             </mesh>
-                            <Text fontSize={0.5} color="#ff6b6b">
+                            <Label fontSize={0.5} color="#ff6b6b">
                               {isExpanded ? "♻ ▼" : `♻ +${otherCount}`}
-                            </Text>
+                            </Label>
                             {hoveredCycleNode === node.id && !isExpanded && (
                               <Html center style={{ pointerEvents: 'none' }}>
                                 <div style={{
@@ -2175,9 +2201,9 @@ export default function App() {
                               <planeGeometry args={[4, 1.2]} />
                               <meshBasicMaterial color="#333" transparent opacity={0.8} />
                             </mesh>
-                            <Text fontSize={0.45} color="#fff" position={[0, 0, 0.1]}>
+                            <Label fontSize={0.45} color="#fff" position={[0, 0, 0.1]}>
                               {node.truncatedCalls ? `+${node.totalCallees} (Truncated)` : `+${hiddenChildCount} more`}
-                            </Text>
+                            </Label>
                           </Billboard>
                         )}
                       </Float>
@@ -2236,6 +2262,7 @@ export default function App() {
                 })()}
 
                 <ContactShadows position={[0, -20, 0]} opacity={0.3} scale={100} blur={2.5} far={40} />
+                </Suspense>
               </Canvas>
 
               {/* Transparency Indicator */}

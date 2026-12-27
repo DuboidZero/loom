@@ -1,8 +1,11 @@
 import React, { useRef, useEffect, useCallback } from 'react';
-import Editor from '@monaco-editor/react';
+import Editor, { loader } from '@monaco-editor/react';
 import ReactMarkdown from 'react-markdown';
 import OllamaNotice from './OllamaNotice';
 import remarkGfm from 'remark-gfm';
+
+// Use the copy that ships with Loom (scripts/copy-editor.js), not a CDN
+loader.config({ paths: { vs: `${window.location.origin}/monaco/vs` } });
 
 // ---------------------------------------------------------------------------
 // Paste intelligence helpers

@@ -48,10 +48,9 @@ if not command -q cargo
     echo "    Install with: sudo pacman -S rustup && rustup default stable"
 end
 
-# ---------------------------------------------------------------------------
-# Fix WebKit / Wayland DMA-BUF protocol error
-# ---------------------------------------------------------------------------
-set -x WEBKIT_DISABLE_DMABUF_RENDERER 1
+# If the window fails with a Wayland "protocol error", start it like this:
+#   WEBKIT_DISABLE_DMABUF_RENDERER=1 ./dev.fish
+# It was always on before, but it makes the graph about 15 times slower.
 
 # ---------------------------------------------------------------------------
 # Start Python backend in the background
@@ -59,7 +58,7 @@ set -x WEBKIT_DISABLE_DMABUF_RENDERER 1
 echo "$GREEN  → Starting Python backend...$RESET"
 $VENV_PYTHON $SERVER_PY &
 set BACKEND_PID $last_pid
-echo "    PID $BACKEND_PID — listening on http://127.0.0.1:8000"
+echo "    PID $BACKEND_PID — listening on http://127.0.0.1:17845"
 
 # Give uvicorn a moment to bind the port before Tauri opens the window
 sleep 2
