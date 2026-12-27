@@ -4,8 +4,8 @@ import ahocorasick
 from datetime import datetime, timezone
 import git 
 from git import Repo
-from fastapi import FastAPI
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import tempfile
@@ -116,7 +116,24 @@ def _find_calls_ac(code: str, current_name: str, automaton) -> list:
     return hits
 
 app = FastAPI()
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+# Only the Loom window may call this server. Browsers attach an Origin header
+# that web pages cannot forge, so any other website is turned away.
+ALLOWED_ORIGINS = [
+    "tauri://localhost",        # packaged app: Linux, macOS
+    "http://tauri.localhost",   # packaged app: Windows
+]
+if not getattr(sys, "frozen", False):
+    ALLOWED_ORIGINS.append("http://localhost:3000")  # `npm start` dev server
+
+
+@app.middleware("http")
+async def require_loom_origin(request: Request, call_next):
+    if request.headers.get("origin") not in ALLOWED_ORIGINS:
+        return JSONResponse({"error": "Forbidden"}, status_code=403)
+    return await call_next(request)
+
+
+app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 logger = logging.getLogger(__name__)
 
 # --- Configuration & Constants ---
@@ -250,6 +267,38 @@ def _is_within_path(path: str, root: str) -> bool:
     except ValueError:
         # Different drives on Windows can raise ValueError.
         return False
+
+
+def _allowed_roots() -> list:
+    """
+    Directories that may contain a repository to analyse. Extra ones can be
+    added with LOOM_ALLOWED_ROOTS (separated by os.pathsep).
+    """
+    roots = [os.path.expanduser("~"), tempfile.gettempdir()]
+    if os.name == "nt":
+        roots += [f"{d}:\\" for d in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{d}:\\")]
+    else:
+        roots += ["/mnt", "/media", "/run/media", "/srv", "/opt"]
+    roots += os.environ.get("LOOM_ALLOWED_ROOTS", "").split(os.pathsep)
+    return [os.path.realpath(r) for r in roots if r]
+
+
+def _resolve_repo_path(path: str) -> str | None:
+    """
+    Normalises a client-supplied repository path. Returns None unless it
+    resolves (symlinks included) to a location inside an allowed root.
+    """
+    full_path = os.path.realpath(path.replace("\\", "/"))
+    for root in _allowed_roots():
+        if full_path.startswith(os.path.join(root, "")):
+            return full_path
+    return None
+
+
+_PATH_NOT_ALLOWED = (
+    "Folder is outside the allowed locations. "
+    "Add it to the LOOM_ALLOWED_ROOTS environment variable."
+)
 
 
 class ConfigUpdate(BaseModel):
@@ -827,12 +876,15 @@ async def map_repo(path: str):
     4. Detects Strongly Connected Components (SCCs) to handle cycles.
     """
     global global_symbols, call_graph, reverse_call_graph, all_nodes, current_repo_path, all_links, scc_map, scc_members
+    safe_path = _resolve_repo_path(path)
+    if safe_path is None:
+        return {"error": _PATH_NOT_ALLOWED}
     global_symbols = {} 
     call_graph = {}
     reverse_call_graph = {}
     local_all_nodes = []
     all_links = []
-    clean_path = path.replace("\\", "/")
+    clean_path = safe_path.replace("\\", "/")
     current_repo_path = clean_path
     local_all_nodes.append({"id": "repo-root", "label": "ROOT", "type": "root"})
     file_paths = _collect_files(clean_path)
@@ -1018,6 +1070,11 @@ def map_repo_stream(path: str):
         global global_symbols, call_graph, reverse_call_graph
         global all_nodes, current_repo_path, all_links, scc_map, scc_members
 
+        safe_path = _resolve_repo_path(path)
+        if safe_path is None:
+            yield f"data: {json.dumps({'type': 'error', 'message': _PATH_NOT_ALLOWED})}\n\n"
+            return
+
         # Reset all global graph state
         global_symbols = {}
         call_graph = {}
@@ -1026,7 +1083,7 @@ def map_repo_stream(path: str):
         scc_members = {}
         local_all_nodes = []
         all_links = []
-        clean_path = path.replace("\\", "/")
+        clean_path = safe_path.replace("\\", "/")
         current_repo_path = clean_path
 
         # Emit root node immediately so frontend isn't blank
@@ -2192,7 +2249,9 @@ async def git_status(req: GitStatusRequest):
     Returns Git working-tree status for files in the repository.
     Maps file status (M/A/D) to graph node IDs.
     """
-    repo_path = os.path.realpath(req.repo_path.replace("\\", "/"))
+    repo_path = _resolve_repo_path(req.repo_path)
+    if repo_path is None:
+        return {"is_git_repo": False, "status": {}, "error": _PATH_NOT_ALLOWED}
     if current_repo_path and not _is_within_path(repo_path, os.path.realpath(current_repo_path)):
         return {"is_git_repo": False, "status": {}, "error": "Path outside current repository"}
     
