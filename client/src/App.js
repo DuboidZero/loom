@@ -45,12 +45,12 @@ function TopMenuBar({
   onOpenSettings, onOpenAbout,
   nodes, selectedNodes,
   loading,
+  openMenu, setOpenMenu,
 }) {
-  const [openMenu, setOpenMenu] = useState(null); // 'workspace' | 'view' | 'export' | 'settings'
   const [githubModalOpen, setGithubModalOpen] = useState(false);
   const [githubUrlInput, setGithubUrlInput] = useState('');
 
-  const closeAll = () => setOpenMenu(null);
+  const closeAll = useCallback(() => setOpenMenu(null), [setOpenMenu]);
 
   const handleGithubSubmit = () => {
     if (!githubUrlInput.trim()) return;
@@ -66,7 +66,7 @@ function TopMenuBar({
       document.addEventListener('click', handler);
       return () => document.removeEventListener('click', handler);
     }
-  }, [openMenu]);
+  }, [openMenu, closeAll]);
 
   return (
     <>
@@ -167,7 +167,6 @@ function TopMenuBar({
             )}
           </div>
         )}
-
 
         <div className="top-menubar__spacer" />
 
@@ -349,12 +348,9 @@ export default function App() {
   const [repoPath, setRepoPath] = useState("");
   const [loading, setLoading] = useState(false);
 
-  // Nodes and links that handleScan() received but that are not shown yet
-  const streamBufferRef = useRef({ nodes: [], links: [] });
   // Raised whenever the workspace changes, so a slow scan cannot fill the
   // graph after it was closed or replaced
   const scanIdRef = useRef(0);
-  const [scanProgress, setScanProgress] = useState({ files: 0, total: 0, phase: '' });
 
   const workspaceName = useMemo(
     () => repoPath ? repoPath.replace(/\\/g, '/').split('/').pop() || repoPath : null,
@@ -370,13 +366,10 @@ export default function App() {
   const [hiddenLangs, setHiddenLangs] = useState(new Set());
   const [hiddenTypes, setHiddenTypes] = useState(new Set(HIDDEN_BY_DEFAULT));
   const [showRelationships, setShowRelationships] = useState(true);
-  const [showFilterMenu, setShowFilterMenu] = useState(false);
 
   const [selectedNodes, setSelectedNodes] = useState(new Set()); // shift-clicked, to export only these
-  const [showExportMenu, setShowExportMenu] = useState(false);
 
-  const [showModeMenu, setShowModeMenu] = useState(false);
-  const [showSettingsMenu, setShowSettingsMenu] = useState(false);
+  const [openMenu, setOpenMenu] = useState(null); // 'workspace' | 'view' | 'export' | 'settings'
   const [clearingCache, setClearingCache] = useState(false);
 
   // Call graph
@@ -406,24 +399,6 @@ export default function App() {
     const filterConfig = { ...filterState, expandedSCCs };
     return applyFilters(callersGraphData.nodes, callersGraphData.edges, filterConfig);
   }, [callersGraphData, filterState, expandedSCCs]);
-
-  // Shows buffered nodes four times a second, since every change to the graph
-  // means a new layout
-  useEffect(() => {
-    if (!loading) return;
-    const interval = setInterval(() => {
-      const { nodes: bn, links: bl } = streamBufferRef.current;
-      if (bn.length > 0 || bl.length > 0) {
-        streamBufferRef.current = { nodes: [], links: [] };
-        setNodes(prev => {
-          const existing = new Set(prev.map(n => n.id));
-          return [...prev, ...bn.filter(n => !existing.has(n.id))];
-        });
-        setLinks(prev => [...prev, ...bl]);
-      }
-    }, 250);
-    return () => clearInterval(interval);
-  }, [loading]);
 
   /** Resizes the dock while its top edge is dragged. Opens it if needed. */
   const startDockResize = useCallback((e) => {
@@ -665,7 +640,10 @@ export default function App() {
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
+        if (e.key === 'Escape') e.target.blur();
+        return;
+      }
 
       const key = e.key.toLowerCase();
 
@@ -703,15 +681,11 @@ export default function App() {
           cycleMode: prev.cycleMode === 'collapse' ? 'show' : 'collapse'
         }));
       } else if (key === keybinds.export) {
-        setShowExportMenu(prev => !prev);
-        setShowModeMenu(false);
-        setShowSettingsMenu(false);
+        if (nodes.length > 0) setOpenMenu(menu => menu === 'export' ? null : 'export');
       } else if (key === 'escape') {
         // Closes one thing at a time, starting with the topmost
-        if (showModeMenu || showExportMenu || showSettingsMenu) {
-          setShowModeMenu(false);
-          setShowExportMenu(false);
-          setShowSettingsMenu(false);
+        if (openMenu) {
+          setOpenMenu(null);
           return;
         }
         
@@ -724,6 +698,8 @@ export default function App() {
           const targetNode = inspectorNode || selected;
           setView('map');
           setInspectorNode(null);
+          setCallersGraphData(null);
+          setCallersSourceFile(null);
           if (targetNode) {
             const targetId = targetNode.id;
             const targetName = targetNode.name || targetNode.label;
@@ -743,10 +719,10 @@ export default function App() {
           return;
         }
         
-        if (view === 'map') {
+        if (view === 'map' && selected) {
           if (!inspectorCollapsed) {
             setInspectorCollapsed(true);
-          } else if (selected) {
+          } else {
             // Step out one level: method -> class -> file -> overview
             const parent = isSymbol(selected) && nodes.find(n => n.id === selected.parent);
             if (parent) {
@@ -762,8 +738,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     keybinds, view, selected, inspectorNode, nodes, 
-    showModeMenu, showExportMenu, showSettingsMenu,
-    dockOpen, inspectorCollapsed, openSource, dockHeight
+    openMenu, dockOpen, inspectorCollapsed, openSource
   ]);
 
   /** Sends the settings to the backend, which keeps them until Loom closes. */
@@ -826,104 +801,6 @@ export default function App() {
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup',   onUp);
   }, [rightWidth]);
-
-  /**
-   * Scans a repository and shows its nodes while they are still being found.
-   * Not used at the moment: every scan goes through triggerScan().
-   */
-  const handleScan = async () => {
-    if (!repoPath) return alert("Enter a path or GitHub URL.");
-    setLoading(true);
-    setSelected(null);
-    setSelectedNodes(new Set());
-    setDetails("");
-    setNodes([]);
-    setLinks([]);
-    streamBufferRef.current = { nodes: [], links: [] };
-    setScanProgress({ files: 0, total: 0, phase: 'Scanning...' });
-
-    const isGithub = isGithubRepositoryUrl(repoPath);
-
-    if (isGithub) {
-      try {
-        const endpoint = `${API}/map-github?repo_url=${encodeURIComponent(repoPath.trim())}`;
-        const res = await fetch(endpoint);
-        const data = await res.json();
-        if (data.error) throw new Error(data.error);
-        setNodes(data.nodes || []);
-        setLinks(data.links || []);
-      } catch (e) { alert("Error: " + e.message); }
-      setScanProgress({ files: 0, total: 0, phase: '' });
-      setLoading(false);
-      return;
-    }
-
-    const url = `${API}/map-repo-stream?path=${encodeURIComponent(repoPath.replace(/\\/g, "/"))}`;
-    const es = new EventSource(url);
-    const seenNodeIds = new Set();
-
-    es.onmessage = (evt) => {
-      let msg;
-      try { msg = JSON.parse(evt.data); } catch { return; }
-
-      switch (msg.type) {
-        case 'meta':
-          setScanProgress(p => ({ ...p, total: msg.totalFiles, phase: 'Parsing files' }));
-          break;
-
-        case 'status':
-          setScanProgress(p => ({ ...p, phase: msg.message }));
-          break;
-
-        case 'nodes': {
-          const fresh = (msg.nodes || []).filter(n => !seenNodeIds.has(n.id));
-          fresh.forEach(n => seenNodeIds.add(n.id));
-          streamBufferRef.current.nodes.push(...fresh);
-          streamBufferRef.current.links.push(...(msg.links || []));
-          if (msg.progress !== undefined)
-            setScanProgress(p => ({ ...p, files: msg.progress }));
-          break;
-        }
-
-        case 'links':
-          streamBufferRef.current.links.push(...(msg.links || []));
-          break;
-
-        case 'done': {
-          // Show what is left in the buffer
-          const { nodes: bn, links: bl } = streamBufferRef.current;
-          streamBufferRef.current = { nodes: [], links: [] };
-          if (bn.length > 0 || bl.length > 0) {
-            setNodes(prev => {
-              const existing = new Set(prev.map(n => n.id));
-              return [...prev, ...bn.filter(n => !existing.has(n.id))];
-            });
-            setLinks(prev => [...prev, ...bl]);
-          }
-          es.close();
-          setLoading(false);
-          setScanProgress({ files: 0, total: 0, phase: '' });
-          break;
-        }
-
-        case 'error':
-          es.close();
-          setLoading(false);
-          setScanProgress({ files: 0, total: 0, phase: '' });
-          alert("Scan error: " + msg.message);
-          break;
-
-        default: break;
-      }
-    };
-
-    es.onerror = () => {
-      es.close();
-      setLoading(false);
-      setScanProgress({ files: 0, total: 0, phase: '' });
-      alert("Streaming connection lost. Check the backend is running.");
-    };
-  };
 
   /** Saves a file as a download, when Loom runs in a browser. */
   const downloadFallback = (filename, content, mimeType = 'text/plain') => {
@@ -992,7 +869,6 @@ export default function App() {
     } catch (e) {
       alert("Export failed: " + e.message);
     }
-    setShowExportMenu(false);
   };
 
   /** Like exportJSON(), but as a flat drawing. */
@@ -1171,7 +1047,6 @@ export default function App() {
     } catch (e) {
       alert("SVG export failed: " + e.message);
     }
-    setShowExportMenu(false);
   };
 
   /** Selects a node, or with Shift adds it to the nodes to export. */
@@ -1342,24 +1217,6 @@ export default function App() {
     }
   }, [callPerspective]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Escape leaves the call graph. Selecting the node again moves the camera to it.
-  useEffect(() => {
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && view === 'callers') {
-        const currentSelected = selected;
-        setView('map');
-        setCallersGraphData(null);
-        setCallersSourceFile(null);
-        if (currentSelected) {
-          setSelected(null);
-          setTimeout(() => setSelected(currentSelected), 100);
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [view, selected]); // eslint-disable-line react-hooks/exhaustive-deps
-
   const layout = useMemo(() => createLayout(nodes, hiddenTypes, hiddenLangs), [nodes, hiddenTypes, hiddenLangs]);
   // Without relationships, nodes that are only there because they are called go too
   const graphView = useMemo(
@@ -1374,12 +1231,6 @@ export default function App() {
   // Graphs share their space with the side panels, so nothing hides behind them
   const inspectorWidth = !selected ? 0 : inspectorCollapsed ? 28 : rightWidth;
   const callGraphWidth = inspectorNode ? `(100% - ${CALL_PANEL_WIDTH})` : '100%';
-
-  const presentLanguages = useMemo(() => {
-    const exts = new Set();
-    nodes.forEach(n => n.type === "file" && exts.add(n.label.split('.').pop().toLowerCase()));
-    return Array.from(exts);
-  }, [nodes]);
 
   const getNodeColor = (node) => {
     if (selected?.id === node.id) return "#00ff88";
@@ -1493,6 +1344,8 @@ export default function App() {
         nodes={nodes}
         selectedNodes={selectedNodes}
         loading={loading}
+        openMenu={openMenu}
+        setOpenMenu={setOpenMenu}
       />
 
       <div className="app-body">
@@ -1533,19 +1386,6 @@ export default function App() {
         <div className="app-main-area">
           <div className="app-canvas-area">
           {loading && <div className="scan-loading-bar" />}
-          {loading && scanProgress.phase && (
-            <div style={{
-              position: 'absolute', top: 6, left: '50%', transform: 'translateX(-50%)',
-              fontSize: '11px', fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)',
-              background: 'var(--bg-primary)', padding: '2px var(--space-md)', borderRadius: 2,
-              border: '1px solid var(--border-default)', zIndex: 600, whiteSpace: 'nowrap',
-              pointerEvents: 'none'
-            }}>
-              {scanProgress.phase}
-              {scanProgress.total > 0 && ` — ${scanProgress.files} / ${scanProgress.total} files`}
-            </div>
-          )}
-
 
           {!hasWorkspace && (
             <WelcomeScreen
@@ -1813,7 +1653,6 @@ export default function App() {
                         </div>
                       </div>
 
-
                       <div style={{ ...styles.inspectorSection, display: 'flex', gap: 'var(--space-sm)', marginTop: 'var(--space-xs)' }}>
                         <button
                           style={{ ...styles.btnPrimary, flex: 1, padding: 'var(--space-sm)', fontSize: '11px' }}
@@ -1859,7 +1698,7 @@ export default function App() {
                 )
               )}
 
-              <Canvas shadows onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); setShowModeMenu(false); setShowExportMenu(false); setShowSettingsMenu(false); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
+              <Canvas shadows onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
                 <Suspense fallback={null}>
                 <CameraHandler selected={selected} layout={layoutPositions} reach={graphView.reach} sphereRadius={sphereRadius} focusSignal={cameraFocusSignal} dockOpen={dockOpen} />
                 <PerspectiveCamera makeDefault position={[0, sphereRadius * 2, sphereRadius * 2.8]} fov={35} far={10000} />
@@ -2259,14 +2098,6 @@ export default function App() {
 }
 
 const styles = {
-  container: {
-    width: '100vw',
-    height: '100vh',
-    background: 'var(--bg-primary)',
-    fontFamily: 'var(--font-mono)',
-    overflow: 'hidden',
-    position: 'relative'
-  },
 
   canvas: {
     position: 'absolute',
@@ -2274,87 +2105,6 @@ const styles = {
     left: 0,
     width: '100%',
     height: '100%'
-  },
-
-  commandBar: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    width: '100%',
-    height: '48px',
-    background: 'var(--bg-secondary)',
-    borderBottom: `1px solid var(--border-default)`,
-    zIndex: 1000,
-    display: 'flex',
-    alignItems: 'center',
-    padding: '0 var(--space-lg)',
-    gap: 'var(--space-xl)',
-    boxSizing: 'border-box'
-  },
-
-  branding: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-sm)',
-    cursor: 'pointer',
-    transition: 'opacity var(--transition-fast)'
-  },
-
-  logoIcon: {
-    width: '20px',
-    height: '20px',
-    objectFit: 'contain',
-    opacity: 0.9
-  },
-
-  logoText: {
-    fontSize: '12px',
-    fontWeight: 600,
-    letterSpacing: '0.15em',
-    color: 'var(--text-secondary)',
-    textTransform: 'uppercase'
-  },
-
-  tabNav: {
-    display: 'flex',
-    gap: 'var(--space-xs)',
-    flex: 1
-  },
-
-  tab: {
-    background: 'none',
-    border: 'none',
-    color: 'var(--text-tertiary)',
-    padding: 'var(--space-sm) var(--space-lg)',
-    cursor: 'pointer',
-    fontSize: '13px',
-    fontFamily: 'var(--font-mono)',
-    transition: 'all var(--transition-fast)',
-    borderBottom: '2px solid transparent',
-    marginBottom: '-1px'
-  },
-
-  tabActive: {
-    color: 'var(--text-primary)',
-    borderBottomColor: 'var(--accent-primary)'
-  },
-
-  scanControls: {
-    display: 'flex',
-    gap: 'var(--space-sm)',
-    alignItems: 'center'
-  },
-
-  pathInput: {
-    background: 'var(--bg-tertiary)',
-    border: `1px solid var(--border-default)`,
-    color: 'var(--text-primary)',
-    padding: 'var(--space-sm) var(--space-md)',
-    fontSize: '12px',
-    fontFamily: 'var(--font-mono)',
-    width: '320px',
-    outline: 'none',
-    transition: 'border-color var(--transition-fast)'
   },
 
   btnPrimary: {
@@ -2395,79 +2145,6 @@ const styles = {
     marginTop: 'var(--space-sm)',
     width: '100%',
     textAlign: 'left'
-  },
-
-  controlStrip: {
-    position: 'absolute',
-    bottom: 'var(--space-lg)',
-    left: 'var(--space-lg)',
-    zIndex: 100,
-    display: 'flex',
-    gap: 'var(--space-md)',
-    alignItems: 'center'
-  },
-
-  controlBtn: {
-    background: 'var(--bg-tertiary)',
-    border: `1px solid var(--border-emphasis)`,
-    color: 'var(--text-secondary)',
-    padding: 'var(--space-md) var(--space-lg)',
-    fontSize: '12px',
-    fontFamily: 'var(--font-mono)',
-    cursor: 'pointer',
-    transition: 'all var(--transition-fast)',
-    backdropFilter: 'blur(10px)'
-  },
-
-  searchInput: {
-    background: 'var(--bg-tertiary)',
-    border: `1px solid var(--border-emphasis)`,
-    color: 'var(--text-primary)',
-    padding: 'var(--space-md) var(--space-lg)',
-    fontSize: '12px',
-    fontFamily: 'var(--font-mono)',
-    width: '200px',
-    outline: 'none',
-    transition: 'border-color var(--transition-fast)',
-    backdropFilter: 'blur(10px)'
-  },
-
-  filterPanel: {
-    position: 'absolute',
-    bottom: '52px',
-    left: 0,
-    width: '240px',
-    background: 'var(--bg-tertiary)',
-    border: `1px solid var(--border-emphasis)`,
-    padding: 'var(--space-lg)',
-    zIndex: 200,
-    animation: 'slideDown 0.2s ease',
-    backdropFilter: 'blur(10px)'
-  },
-
-  filterSection: {
-    marginBottom: 'var(--space-sm)'
-  },
-
-  filterHeader: {
-    fontSize: '10px',
-    color: 'var(--text-tertiary)',
-    letterSpacing: '0.1em',
-    marginBottom: 'var(--space-sm)',
-    fontWeight: 600,
-    textTransform: 'uppercase'
-  },
-
-  filterItem: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    padding: 'var(--space-sm)',
-    fontSize: '12px',
-    color: 'var(--text-primary)',
-    cursor: 'pointer',
-    transition: 'background var(--transition-fast)',
-    marginBottom: '2px'
   },
 
   inspector: {
@@ -2541,18 +2218,6 @@ const styles = {
     lineHeight: 1.7,
   },
 
-  codeBlock: {
-    background: 'var(--bg-secondary)',
-    border: `1px solid var(--border-subtle)`,
-    padding: 'var(--space-md)',
-    fontSize: '11px',
-    color: 'var(--text-tertiary)',
-    lineHeight: 1.6,
-    overflowX: 'auto',
-    maxHeight: '300px',
-    margin: 0
-  },
-
   callersControls: {
     position: 'absolute',
     top: 'var(--space-lg)',
@@ -2584,77 +2249,6 @@ const styles = {
     fontSize: '11px',
     width: '40px',
     fontFamily: 'var(--font-mono)'
-  },
-
-  callersTree: {
-    marginTop: 'var(--space-md)'
-  },
-
-  callerNode: {
-    padding: 'var(--space-sm)',
-    fontSize: '11px',
-    color: 'var(--text-primary)',
-    borderLeft: '2px solid var(--border-emphasis)',
-    marginBottom: 'var(--space-xs)',
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-sm)'
-  },
-
-  depthBadge: {
-    background: 'var(--accent-primary)',
-    color: 'var(--bg-primary)',
-    padding: '2px var(--space-sm)',
-    fontSize: '9px',
-    fontWeight: 600,
-    borderRadius: '2px'
-  },
-
-  entryPointBadge: {
-    background: 'var(--error)',
-    color: '#fff',
-    padding: '2px var(--space-sm)',
-    fontSize: '9px',
-    fontWeight: 600,
-    borderRadius: '2px',
-    marginLeft: 'auto'
-  },
-
-  warningBadge: {
-    background: 'rgba(255, 193, 7, 0.1)',
-    border: '1px solid rgba(255, 193, 7, 0.3)',
-    color: '#ffc107',
-    padding: 'var(--space-sm)',
-    fontSize: '11px',
-    marginTop: 'var(--space-sm)',
-    marginBottom: 'var(--space-md)'
-  },
-
-  errorMessage: {
-    background: 'rgba(244, 67, 54, 0.1)',
-    border: '1px solid rgba(244, 67, 54, 0.3)',
-    color: '#f44336',
-    padding: 'var(--space-md)',
-    fontSize: '11px',
-    lineHeight: 1.5
-  },
-
-  perspectiveToggle: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 'var(--space-xs)',
-    fontSize: '10px',
-    color: 'var(--text-secondary)',
-    marginBottom: '0px'
-  },
-
-  radioLabel: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-sm)',
-    cursor: 'pointer',
-    fontSize: '11px',
-    color: 'var(--text-primary)'
   },
 
   overlay: {
@@ -2757,13 +2351,6 @@ const styles = {
     marginTop: 'var(--space-md)'
   },
 
-  link: {
-    color: 'var(--accent-primary)',
-    textDecoration: 'none',
-    borderBottom: `1px solid transparent`,
-    transition: 'border-color var(--transition-fast)'
-  },
-
   // Inspector of the call graph
   inspectorPanel: {
     position: 'absolute',
@@ -2848,34 +2435,6 @@ const styles = {
     wordBreak: 'break-word'
   },
 
-  filterControls: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-md)',
-    marginLeft: 'var(--space-lg)',
-    padding: 'var(--space-xs) 0'
-  },
-
-  filterSelect: {
-    background: 'var(--bg-tertiary)',
-    border: '1px solid var(--border-default)',
-    color: 'var(--text-primary)',
-    padding: 'var(--space-xs) var(--space-sm)',
-    fontSize: '11px',
-    fontFamily: 'var(--font-mono)',
-    cursor: 'pointer',
-    outline: 'none'
-  },
-
-  filterCheckbox: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-xs)',
-    fontSize: '11px',
-    color: 'var(--text-secondary)',
-    cursor: 'pointer'
-  },
-
   hiddenIndicator: {
     position: 'absolute',
     bottom: 'var(--space-lg)',
@@ -2893,91 +2452,4 @@ const styles = {
     zIndex: 100
   },
 
-  exportDropdown: {
-    position: 'absolute',
-    top: '100%',
-    left: 0,
-    marginTop: 'var(--space-xs)',
-    background: 'var(--bg-secondary)',
-    border: '1px solid var(--border-emphasis)',
-    minWidth: '160px',
-    zIndex: 1000,
-    boxShadow: '0 4px 12px rgba(0, 0, 0, 0.4)'
-  },
-
-  exportOption: {
-    padding: 'var(--space-md) var(--space-lg)',
-    fontSize: '12px',
-    color: 'var(--text-primary)',
-    cursor: 'pointer',
-    fontFamily: 'var(--font-mono)',
-    transition: 'background var(--transition-fast)'
-  },
-
-  exportHint: {
-    padding: 'var(--space-sm) var(--space-lg)',
-    fontSize: '10px',
-    color: 'var(--text-tertiary)',
-    borderTop: '1px solid var(--border-subtle)',
-    fontStyle: 'italic'
-  },
-
-  dropdownContainer: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 'var(--space-sm)',
-    marginLeft: 'auto'
-  },
-
-  dropdown: {
-    position: 'absolute',
-    top: '100%',
-    left: 0,
-    marginTop: 'var(--space-xs)',
-    background: 'var(--bg-secondary)',
-    border: '1px solid var(--border-emphasis)',
-    minWidth: '180px',
-    zIndex: 1000,
-    boxShadow: '0 4px 16px rgba(0, 0, 0, 0.5)'
-  },
-
-  dropdownSection: {
-    padding: 'var(--space-sm) var(--space-lg) var(--space-xs)',
-    fontSize: '9px',
-    color: 'var(--text-tertiary)',
-    letterSpacing: '0.1em',
-    fontWeight: 600,
-    textTransform: 'uppercase'
-  },
-
-  dropdownOption: {
-    padding: 'var(--space-md) var(--space-lg)',
-    fontSize: '12px',
-    color: 'var(--text-primary)',
-    cursor: 'pointer',
-    fontFamily: 'var(--font-mono)',
-    transition: 'background var(--transition-fast)',
-    ':hover': {
-      background: 'var(--bg-tertiary)'
-    }
-  },
-
-  dropdownOptionActive: {
-    background: 'rgba(163, 255, 92, 0.1)',
-    color: 'var(--accent-primary)'
-  },
-
-  dropdownDivider: {
-    height: '1px',
-    background: 'var(--border-subtle)',
-    margin: 'var(--space-xs) 0'
-  },
-
-  dropdownHint: {
-    padding: 'var(--space-sm) var(--space-lg)',
-    fontSize: '10px',
-    color: 'var(--text-tertiary)',
-    borderTop: '1px solid var(--border-subtle)',
-    fontStyle: 'italic'
-  }
 };

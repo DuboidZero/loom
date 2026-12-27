@@ -172,31 +172,3 @@ export const DEFAULT_FILTER_STATE = {
     maxDepth: 10,
     expandedSCCs: new Set()
 };
-
-/** Ready-made filter settings. Not offered in the interface yet. */
-export const FILTER_PRESETS = {
-    readable: {
-        cycleMode: 'collapse',
-        hideUtility: true,
-        maxSccSize: 5,
-        maxDepth: 10
-    },
-    full: {
-        cycleMode: 'show',
-        hideUtility: false,
-        maxSccSize: Infinity,
-        maxDepth: Infinity
-    },
-    cyclesOnly: {
-        cycleMode: 'only',
-        hideUtility: false,
-        maxSccSize: Infinity,
-        maxDepth: Infinity
-    },
-    minimal: {
-        cycleMode: 'hide',
-        hideUtility: true,
-        maxSccSize: 3,
-        maxDepth: 5
-    }
-};
