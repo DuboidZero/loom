@@ -308,7 +308,8 @@ function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, doc
       } else if (!selected) {
         const defaultDistance = sphereRadius * 3.5;
         const defaultHeight   = sphereRadius * 2;
-        controls.current?.setLookAt(0, defaultHeight, defaultDistance, 0, 0, 0, true);
+        const glide = Object.keys(layout).length > 0; // nobody sees it in an empty graph
+        controls.current?.setLookAt(0, defaultHeight, defaultDistance, 0, 0, 0, glide);
       }
       invalidate(); // large graphs are only drawn on demand
     });
