@@ -76,12 +76,13 @@ jobs:
         shell: bash
         env:
           # Only releases are signed, so pull requests never see the key
-          SIGN: ${{ inputs.upload_url != '' || inputs.signed == true }}
+          # Not named SIGN: the AppImage tool would then want a GPG key
+          SIGN_UPDATES: ${{ inputs.upload_url != '' || inputs.signed == true }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ (inputs.upload_url != '' || inputs.signed == true) && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (inputs.upload_url != '' || inputs.signed == true) && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         # --verbose, because otherwise a failing AppImage gives no reason
         run: |
-          if [ "$SIGN" = true ]; then
+          if [ "$SIGN_UPDATES" = true ]; then
             npm run build:linux -- --verbose --config src-tauri/release.conf.json
           else
             npm run build:linux -- --verbose

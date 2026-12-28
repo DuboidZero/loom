@@ -71,11 +71,11 @@ jobs:
         shell: bash
         env:
           # Only releases are signed, so pull requests never see the key
-          SIGN: ${{ inputs.upload_url != '' || inputs.signed == true }}
+          SIGN_UPDATES: ${{ inputs.upload_url != '' || inputs.signed == true }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ (inputs.upload_url != '' || inputs.signed == true) && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (inputs.upload_url != '' || inputs.signed == true) && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
-          if [ "$SIGN" = true ]; then
+          if [ "$SIGN_UPDATES" = true ]; then
             npm run build:windows -- --config src-tauri/release.conf.json
           else
             npm run build:windows
