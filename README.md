@@ -19,7 +19,7 @@
 
 <br />
 
-[**Download**](#-installation) · [**How It Works**](#-how-it-works) · [**Architecture**](#-architecture) · [**Philosophy**](#-philosophy)
+[**Download**](#installation) · [**How It Works**](#how-it-works) · [**Architecture**](#architecture) · [**Philosophy**](#philosophy)
 
 </div>
 
