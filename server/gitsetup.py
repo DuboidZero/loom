@@ -88,6 +88,9 @@ def _newest_mingit() -> tuple:
     """(file name, address, SHA-256) of the newest MinGit for this processor."""
     kind = "arm64" if platform.machine().upper() == "ARM64" else "64-bit"
     release = requests.get(NEWEST, timeout=20)
+    if release.status_code in (403, 429):  # 60 requests per hour, shared by everyone behind one address
+        raise GitDownloadError("GitHub gets too many requests from your network right now. "
+                               "Try again in an hour, or install Git from git-scm.com.")
     release.raise_for_status()
     for asset in release.json()["assets"]:
         if re.fullmatch(rf"MinGit-[\d.]+-{kind}\.zip", asset["name"]):

@@ -85,12 +85,13 @@ def windows(tmp_path, monkeypatch):
     archive = packed.getvalue()
     asset = lambda name: {"name": name, "browser_download_url": f"https://github/{name}",
                           "digest": "sha256:" + hashlib.sha256(archive).hexdigest()}
-    state = SimpleNamespace(used=[], asked=[], own=tmp_path / "git", online=True, release={"assets": [
+    state = SimpleNamespace(used=[], asked=[], own=tmp_path / "git", online=True, status=200, release={"assets": [
         asset(f"{kind}.zip") for kind in ("MinGit-2.60.0-32-bit", "MinGit-2.60.0-busybox-64-bit",
                                           "MinGit-2.60.0-64-bit", "MinGit-2.60.0-arm64", "PortableGit-2.60.0-64-bit")]})
 
     class Answer:
         headers = {"content-length": str(len(archive))}
+        status_code = property(lambda self: state.status)
         raise_for_status = lambda self: None
         json = lambda self: state.release
         iter_content = lambda self, size: (archive[i:i + size] for i in range(0, len(archive), size))
@@ -167,5 +168,7 @@ def test_replaces_an_old_git_but_can_do_without(windows):
 def test_says_why_there_is_no_git(windows, monkeypatch):
     windows.online = False
     assert "internet" in prepare()[-1]["error"]
+    windows.online, windows.status = True, 403
+    assert "too many requests" in prepare()[-1]["error"]
     monkeypatch.setattr(gitsetup.sys, "platform", "linux")
     assert "package manager" in prepare()[-1]["error"]
