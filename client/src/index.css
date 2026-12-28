@@ -1604,3 +1604,49 @@ canvas {
   color: var(--text-primary);
   border-color: var(--text-tertiary);
 }
+
+/* --- What an AI answer is based on --- */
+.chat-chain {
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.chat-chain summary {
+  cursor: pointer;
+}
+
+.chat-chain-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  padding: 2px 8px;
+  background: transparent;
+  border: none;
+  font: inherit;
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-chain-row:hover {
+  background: var(--border-subtle);
+}
+
+.chat-chain-row--selected {
+  color: var(--accent-primary);
+}
+
+.chat-chain-file {
+  color: var(--text-tertiary);
+}
+
+.left-out-note {
+  margin: 4px 0 8px;
+  font-size: 11px;
+  color: #d9a441;
+}

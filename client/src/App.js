@@ -15,7 +15,7 @@ import Sidebar from './Sidebar';
 import ReactMarkdown from 'react-markdown';
 import logo from './logo.png';
 import labelFont from './fonts/NotoSans-Regular.ttf';
-import BottomDock from './BottomDock';
+import BottomDock, { leftOutNote } from './BottomDock';
 
 const LAST_WORKSPACE_KEY = 'loom_last_workspace';
 const OLLAMA_OFFLINE = 'Ollama is not running'; // how the backend says so
@@ -461,6 +461,7 @@ export default function App() {
   const [selected, setSelected] = useState(null);
   const abortRef = useRef(null); // stops the analysis of the previous node
   const [details, setDetails] = useState("");
+  const [leftOut, setLeftOut] = useState(0); // lines the explanation could not take into account
   const [explained, setExplained] = useState(null); // 'short' or 'full' once an explanation is complete
 
   // Filters of the main graph
@@ -613,32 +614,12 @@ export default function App() {
     return context;
   }, [selected, repoPath, view, nodes.length, callersGraphData, callPerspective, links]);
 
-  /** Sends a question to the AI, with the source of the selected node. */
+  /** Sends a question to the AI, about the selected node. */
   const sendChatMessage = async (msg) => {
     if (!msg.trim() || chatLoading) return;
 
     const context = buildChatContext();
     setChatContextNode(selected);
-
-    // Whole files are left out: they are too large for the model
-    if (selected && selected.type !== 'file' && !context.code) {
-      try {
-        const isGithub = isGithubRepositoryUrl(repoPath);
-        const filePath = isGithub
-          ? (selected.id.split(':')[1] || selected.label)
-          : repoPath.replace(/\\/g, '/') + '/' + (selected.id.split(':')[1] || selected.label);
-        const res = await fetch(`${API}/node-source`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ node_id: selected.id, file_path: filePath })
-        });
-        const data = await res.json();
-        if (data.code) context.code = data.code;
-      } catch (e) {
-        // The question still makes sense without the source
-        console.warn('sendChatMessage: could not fetch source for', selected.id, e);
-      }
-    }
 
     const newMessages = [...chatMessages, { role: 'user', content: msg }];
     setChatMessages(newMessages);
@@ -651,7 +632,8 @@ export default function App() {
     setOllamaNotice(null);
     setChatLoading(true);
     let answer = '';
-    const showAnswer = (content) => setChatMessages([...messages, { role: 'assistant', content }]);
+    let extras = {}; // `chain` and `left_out`, which come before the answer
+    const showAnswer = (content) => setChatMessages([...messages, { role: 'assistant', content, ...extras }]);
 
     try {
       const res = await fetch(`${API}/chat`, {
@@ -674,6 +656,7 @@ export default function App() {
           if (!line.startsWith('data: ')) continue;
           const evt = JSON.parse(line.slice(6));
           if (evt.error) throw new Error(evt.error);
+          if (evt.chain || evt.left_out) extras = { chain: evt.chain, leftOut: evt.left_out };
           if (evt.content) {
             answer += evt.content;
             showAnswer(answer);
@@ -1195,6 +1178,7 @@ export default function App() {
 
     setSelected(node);
     setExplained(null);
+    setLeftOut(0);
 
     if (node.type === "file") {
       setDetails("SYSTEM: FILE NODE SELECTED.\n\nPress Ctrl+1 to view source, or Ctrl+2 to ask the AI Assistant about this file.");
@@ -1256,6 +1240,7 @@ export default function App() {
                 );
                 return;
               }
+              if (evt.left_out) setLeftOut(evt.left_out);
               if (evt.content) {
                 accumulated += evt.content;
                 setDetails(accumulated);
@@ -1356,6 +1341,10 @@ export default function App() {
     } else {
       inspectNode(node);
     }
+  });
+  const onChainSelect = useStable((id) => {
+    const node = nodes.find(n => n.id === id);
+    if (node) inspectNode(node);
   });
   const toggleIgnored = useStable(() => triggerScan(repoPath, !includeIgnored));
   const toggleSidebar = useCallback(() => setSidebarCollapsed(c => !c), []);
@@ -1771,6 +1760,7 @@ export default function App() {
                           >
                             {details}
                           </ReactMarkdown>
+                          {leftOut > 0 && isSymbol(selected) && <div className="left-out-note">{leftOutNote(leftOut)}</div>}
                           {explained && isSymbol(selected) && (
                             <div style={{ display: 'flex', gap: 'var(--space-sm)' }}>
                               <button
@@ -2182,6 +2172,7 @@ export default function App() {
           setChatInput={setChatInput}
           chatLoading={chatLoading}
           sendChatMessage={sendChatMessage}
+          onSelectNode={onChainSelect}
           ollamaNotice={ollamaNotice}
           onStartOllama={startOllamaFromChat}
           onDismissOllamaNotice={() => setOllamaNotice(null)}

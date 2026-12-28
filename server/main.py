@@ -12,13 +12,14 @@ if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()
 
-import os, re, ast, json, shutil, requests, stat, time, sys, hashlib, logging, threading
+import os, re, json, shutil, requests, stat, time, sys, hashlib, logging, threading
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import git
 from gitignore import kept_files
 from parsing import process_file_wrapper, resolve_calls
+from prompts import MAX_ANSWER, MAX_BRIEF, Graph, chat_prompt, explain_prompt, path_of
 from git import Repo
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -31,7 +32,7 @@ from multiprocessing import Pool, cpu_count
 
 # Scanned graphs are kept on disk, so an unchanged repository reopens instantly
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".loom", "graph_cache")
-CACHE_VERSION = 4  # raise this whenever nodes or links change shape
+CACHE_VERSION = 5  # raise this whenever nodes or links change shape
 
 _cache_lock = threading.Lock()  # one cache file is written at a time
 
@@ -935,123 +936,6 @@ def find_documentation_files(file_path: str, repo_root: str) -> str:
     return "\n\n---\n\n".join(doc_content)
 
 
-def extract_docstring_context(code_block: str, node_name: str, node_type: str, file_ext: str) -> str:
-    """
-    The documentation inside a piece of code: docstrings and comments, by the
-    conventions of its language. Empty if there is none.
-    """
-    extracted = []
-    
-    if file_ext in [".py", ".ipynb"]:
-        try:
-            tree = ast.parse(code_block)
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    docstring = ast.get_docstring(node)
-                    if docstring:
-                        extracted.append(f"Docstring:\n{docstring}")
-                    break
-        except:
-            pass
-        
-        lines = code_block.split('\n')
-        leading_comments = []
-        in_def = False
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith('def ') or stripped.startswith('async def ') or stripped.startswith('class '):
-                in_def = True
-                continue
-            if in_def and stripped.startswith('#'):
-                leading_comments.append(stripped[1:].strip())
-            elif in_def and stripped and not stripped.startswith('#'):
-                break
-        if leading_comments:
-            extracted.append(f"Comments:\n" + "\n".join(leading_comments))
-    
-    elif file_ext in [".js", ".jsx", ".ts", ".tsx"]:
-        jsdoc_match = re.search(r'/\*\*[\s\S]*?\*/', code_block)
-        if jsdoc_match:
-            jsdoc = jsdoc_match.group(0)
-            jsdoc_clean = re.sub(r'^\s*\*\s?', '', jsdoc, flags=re.MULTILINE)
-            jsdoc_clean = jsdoc_clean.replace('/**', '').replace('*/', '').strip()
-            if jsdoc_clean:
-                extracted.append(f"JSDoc:\n{jsdoc_clean}")
-        
-        comment_lines = []
-        for line in code_block.split('\n'):
-            stripped = line.strip()
-            if stripped.startswith('//'):
-                comment_lines.append(stripped[2:].strip())
-            elif stripped.startswith('function') or stripped.startswith('const') or stripped.startswith('class'):
-                break
-        if comment_lines:
-            extracted.append(f"Comments:\n" + "\n".join(comment_lines))
-    
-    elif file_ext in [".c", ".cpp", ".h", ".hpp", ".java", ".cs", ".go", ".rs"]:
-        block_match = re.search(r'/\*[\s\S]*?\*/', code_block)
-        if block_match:
-            block = block_match.group(0).replace('/*', '').replace('*/', '')
-            block = re.sub(r'^\s*\*\s?', '', block, flags=re.MULTILINE).strip()
-            if block:
-                extracted.append(f"Block Comment:\n{block}")
-        
-        if file_ext == ".rs":
-            rust_docs = []
-            for line in code_block.split('\n'):
-                stripped = line.strip()
-                if stripped.startswith('///'):
-                    rust_docs.append(stripped[3:].strip())
-                elif stripped.startswith('fn ') or stripped.startswith('pub '):
-                    break
-            if rust_docs:
-                extracted.append(f"Doc Comments:\n" + "\n".join(rust_docs))
-    
-    return "\n\n".join(extracted)
-
-
-# Limits in tokens, only to stop an answer that never ends: a short explanation
-# takes about 100, a detailed one about 500
-MAX_BRIEF = 400
-MAX_ANSWER = 2000
-
-EXPLAIN_RULES = (
-    "You explain code to the programmer who has it open. They can read code, so tell them what it is for "
-    "and what is easy to miss, not what each line does. Use only what the code shows. Say \"probably\" when "
-    "you infer something. Put identifiers in backticks."
-)
-
-EXPLAIN_BRIEFLY = (
-    "Explain `{name}` in 2 or 3 sentences, 60 words at most. Start with what it does and returns, then say what "
-    "the code that uses it needs that for. If the code plainly does not do what its name or comment "
-    "promises, end with what is wrong; most code is fine, and then say nothing about problems.\n"
-    "Plain text: no headings, lists or code blocks. Do not go through the steps or praise the code.\n\n"
-    "Example of the style: `parse_port` turns a string such as \"8080\" into a port number, or returns `None` if "
-    "it is not one. `load_config` relies on the `None` to fall back to the default port."
-)
-
-EXPLAIN_IN_DETAIL = (
-    "Explain `{name}` in detail, under these headings. Leave out a heading if you have nothing specific to say.\n"
-    "## What it does\nIts purpose and result.\n"
-    "## How it works\nThe idea behind it and the decisions that matter, not every line.\n"
-    "## Edge cases\nInputs with a surprising or wrong result, and what happens for them.\n"
-    "## How it fits in\nWho uses it and what they rely on.\n"
-    "Say each thing once. No introduction, no summary at the end, no general advice."
-)
-
-CHAT_RULES = (
-    "You answer a programmer's questions about the code they selected in Loom. It is shown below.\n\n"
-    "- The first sentence answers the question. Questions with \"is\", \"does\" or \"can\" get a yes or no first.\n"
-    "- Then add only what is needed to back that up, and stop. Most answers take 1 to 4 sentences.\n"
-    "- Use a list only for separate items, one short line each. Show code only if they ask for it.\n"
-    "- No headings, introductions, summaries or offers to help, unless they ask for a long explanation.\n"
-    "- Follow the actual code step by step before you answer, but give only the conclusion.\n"
-    "- Use only what is shown, but search all of it: the answer is usually there. Only if it is not, say what is missing. Say \"probably\" when you infer something.\n"
-    "- Call something a bug only if the code does not do what its name or comment promises. Say which line, and for which input.\n"
-    "- Put identifiers in backticks. If they are just chatting or joking, chat back.\n"
-)
-
-
 def _explanation_path(payload: dict) -> str:
     """
     Where the answer to a request is saved. Named after everything that can
@@ -1076,56 +960,6 @@ def _save_explanation(path: str, text: str) -> None:
 SETTLE_TIME = 0.25
 _latest_explanation = None  # the request that counts; older ones stop
 
-def build_contextual_prompt(node_id, node_label, node_type, node_code):
-    """
-    Code around a node, to help the AI explain it: up to 5 callers with their
-    source, and up to 5 callees with only their signature and first comments.
-    Returns (callers, callees).
-    """
-    nodes_by_id = _nodes_by_id
-    
-    MAX_CALLERS = 5
-    MAX_CALLEES = 5
-    MAX_CALLER_LINES = 50
-    
-    callers = reverse_call_graph.get(node_id, [])
-    caller_snippets = []
-    for caller_id in callers[:MAX_CALLERS]:
-        caller_node = nodes_by_id.get(caller_id)
-        if caller_node and caller_node.get('code'):
-            code = caller_node['code']
-            lines = code.split('\n')
-            if len(lines) > MAX_CALLER_LINES:
-                code = '\n'.join(lines[:MAX_CALLER_LINES]) + '\n... (truncated)'
-            caller_snippets.append({
-                'label': caller_node.get('label', caller_id),
-                'code': code
-            })
-    
-    callees = call_graph.get(node_id, [])
-    callee_signatures = []
-    for callee_id in callees[:MAX_CALLEES]:
-        callee_node = nodes_by_id.get(callee_id)
-        if callee_node and callee_node.get('code'):
-            code = callee_node['code']
-            lines = code.split('\n')
-            sig_lines = [lines[0]]
-            if len(lines) > 1:
-                for i in range(1, min(len(lines), 8)):
-                    line = lines[i].strip()
-                    if '"""' in line or "'''" in line or line.startswith('#') or line.startswith('//') or line.startswith('*'):
-                        sig_lines.append(lines[i])
-                        if i > 1 and ('"""' in line or "'''" in line):
-                            break
-                    else:
-                        break
-            callee_signatures.append({
-                'label': callee_node.get('label', callee_id),
-                'signature': '\n'.join(sig_lines)
-            })
-    
-    return caller_snippets, callee_signatures
-
 class ChatRequest(BaseModel):
     """The conversation so far, and what is selected (buildChatContext in App.js)."""
     messages: list[dict]
@@ -1145,12 +979,94 @@ async def node_source(req: NodeSourceRequest):
         return {"error": "Source unavailable for this node.", "code": ""}
     return {"code": node.get("code", "")}
 
+def _event(**data) -> str:
+    """One server-sent event."""
+    return f"data: {json.dumps(data)}\n\n"
+
+
+def _payload(messages: list, max_answer: int, temperature: float, top_p: float) -> dict:
+    return {
+        "model": MODEL,
+        "keep_alive": KEEP_ALIVE,
+        "messages": messages,
+        "stream": True,
+        # Refuse a prompt that is too long, instead of dropping its start
+        "truncate": False,
+        "options": {"temperature": temperature, "top_p": top_p,
+                    "num_ctx": NUM_CTX, "num_predict": max_answer},
+    }
+
+
+# Code has 3 to 4 characters per token, other languages and data far fewer
+CHARS_PER_TOKEN = 3
+_TOO_LONG = re.compile(r"\((\d+) tokens\) exceeds")
+
+
+def _fit(build, max_answer: int):
+    """
+    Yields what `build(budget)` returns, for smaller and smaller budgets in
+    characters. Send the number of tokens a prompt turned out to have to get the
+    next one.
+    """
+    room = NUM_CTX - max_answer - 100
+    budget = room * CHARS_PER_TOKEN
+    while True:
+        tokens = yield build(budget)
+        budget = int(budget * min(room / tokens, 1) * 0.9)
+
+
+def _ask(first: dict, retry, stopped=lambda: False):
+    """
+    Sends a payload to Ollama and yields the answer as events. If the prompt is
+    too long, `retry(tokens)` gives a shorter payload. Returns the whole answer,
+    or None if it was not finished.
+    """
+    payload, text = first, ""
+    for _ in range(5):
+        with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=300) as r:
+            for line in r.iter_lines():
+                if stopped():
+                    return None
+                if not line:
+                    continue
+                chunk = json.loads(line)
+                if error := chunk.get("error"):
+                    if too_long := _TOO_LONG.search(str(error)):
+                        payload = retry(int(too_long.group(1)))
+                        break
+                    yield _event(error=error)
+                    return None
+                if token := chunk.get("message", {}).get("content", ""):
+                    text += token
+                    yield _event(content=token)
+                if chunk.get("done"):
+                    finished = chunk.get("done_reason", "stop") == "stop"
+                    if not finished:
+                        yield _event(content="\n\n*The answer was cut off here, because it got too long.*")
+                    yield _event(done=True)
+                    return text if finished else None
+            else:
+                yield _event(error="Ollama stopped before the answer was complete.")
+                return None
+    yield _event(error="This is too long for the AI model.")
+    return None
+
+
+def _graph() -> Graph:
+    return Graph(_nodes_by_id, call_graph, reverse_call_graph)
+
+
+_STREAM = {"media_type": "text/event-stream",
+           "headers": {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}}
+
+
 @app.post("/get-details")
 async def get_details(req: DetailRequest):
     """
     Explains a node with the AI model, in a few sentences or in detail. Streams
     server-sent events: `content` with the next piece of text, then `done`, or
-    `error`. Finished explanations are saved, and need no Ollama the next time.
+    `error`. Before those, `left_out` has the number of lines that did not fit.
+    Finished explanations are saved, and need no Ollama the next time.
 
     Only the latest request is worked on: whoever clicks through the graph
     does not wait for the nodes passed on the way.
@@ -1160,267 +1076,78 @@ async def get_details(req: DetailRequest):
 
     def generate():
         try:
-            actual_path = req.file_path
-            if not os.path.exists(actual_path):  # a repository cloned from GitHub
-                 rel_path = req.node_id.split(':')[1]
-                 actual_path = os.path.join(TEMP_REPO_DIR, rel_path)
+            node = _nodes_by_id.get(req.node_id) or {
+                "id": req.node_id, "label": req.label, "type": req.node_type}
+            repo_root = current_repo_path or os.path.dirname(req.file_path)
+            docs = find_documentation_files(os.path.join(repo_root, path_of(req.node_id)), repo_root)
+            max_answer = MAX_ANSWER if req.detailed else MAX_BRIEF
+            left_out = 0
 
-            repo_root = current_repo_path if current_repo_path else os.path.dirname(actual_path)
+            def build(budget):
+                nonlocal left_out
+                messages, left_out = explain_prompt(_graph(), node, req.detailed, docs, budget)
+                return _payload(messages, max_answer, temperature=0.2, top_p=0.5)
 
-            doc_context = ""
-            documentation_md = find_documentation_files(actual_path, repo_root)
-            if documentation_md:
-                doc_context += f"\n\nPROJECT DOCUMENTATION:\n---\n{documentation_md}\n---"
-
-            node_code = _nodes_by_id.get(req.node_id, {}).get("code", "")
-
-            if node_code:
-                file_ext = os.path.splitext(actual_path)[1].lower()
-                docstring_context = extract_docstring_context(
-                    node_code, req.label.replace("()", ""), req.node_type, file_ext
-                )
-                if docstring_context:
-                    doc_context += f"\n\nEXISTING DOCUMENTATION FOR '{req.label}':\n---\n{docstring_context}\n---"
-
-            focus_code = node_code if node_code else ""
-            caller_snippets, callee_signatures = build_contextual_prompt(req.node_id, req.label, req.node_type, focus_code)
-
-            # The parts that stay the same for the next symbol come first, so
-            # Ollama can reuse them, and the code to explain comes last, or the
-            # model explains its callers instead
-            prompt_parts = [f"PROJECT DOCUMENTATION:{doc_context}" if doc_context else ""]
-            if caller_snippets:
-                prompt_parts.append(f"CODE THAT USES `{req.label}`:")
-                prompt_parts += [f"{c['label']}:\n```\n{c['code']}\n```" for c in caller_snippets]
-            if callee_signatures:
-                prompt_parts.append(f"WHAT `{req.label}` CALLS:")
-                prompt_parts += [f"{c['label']}:\n```\n{c['signature']}\n```" for c in callee_signatures]
-            if focus_code:
-                prompt_parts.append(f"THE {req.node_type.upper()} TO EXPLAIN, `{req.label}`:\n```\n{focus_code}\n```")
-            prompt_parts.append((EXPLAIN_IN_DETAIL if req.detailed else EXPLAIN_BRIEFLY).format(name=req.label))
-            prompt = "\n\n".join(p for p in prompt_parts if p)
-
-            payload = {
-                "model": MODEL,
-                "keep_alive": KEEP_ALIVE,
-                "messages": [
-                    {"role": "system", "content": EXPLAIN_RULES},
-                    {"role": "user", "content": prompt}
-                ],
-                "stream": True,
-                "options": {
-                    "temperature": 0.2,
-                    "top_p": 0.5,
-                    "num_ctx": NUM_CTX,
-                    "num_predict": MAX_ANSWER if req.detailed else MAX_BRIEF
-                }
-            }
+            attempts = _fit(build, max_answer)
+            payload = next(attempts)
+            if left_out:
+                yield _event(left_out=left_out)
 
             saved = _explanation_path(payload)
             if os.path.isfile(saved) and not req.regenerate:
                 with open(saved, encoding="utf-8") as f:
-                    yield f"data: {json.dumps({'content': f.read()})}\n\n"
-                yield f"data: {json.dumps({'done': True})}\n\n"
+                    yield _event(content=f.read())
+                yield _event(done=True)
                 return
 
             time.sleep(SETTLE_TIME)
             if _latest_explanation is not this_request:
                 return
             if not _is_ollama_alive():
-                yield f"data: {json.dumps({'error': 'Ollama is not running.'})}\n\n"
+                yield _event(error="Ollama is not running.")
                 return
-
-            text = ""
-            with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=300) as r:
-                for line in r.iter_lines():
-                    if _latest_explanation is not this_request:
-                        return
-                    if line:
-                        chunk = json.loads(line)
-                        if chunk.get("error"):
-                            yield f"data: {json.dumps({'error': chunk['error']})}\n\n"
-                            return
-                        token = chunk.get("message", {}).get("content", "")
-                        if token:
-                            text += token
-                            yield f"data: {json.dumps({'content': token})}\n\n"
-                        if chunk.get("done"):
-                            # "length" would mean that it was cut off
-                            if text and chunk.get("done_reason", "stop") == "stop":
-                                _save_explanation(saved, text)
-                            break
-            yield f"data: {json.dumps({'done': True})}\n\n"
-        except Exception as e:
+            text = yield from _ask(payload, attempts.send, lambda: _latest_explanation is not this_request)
+            if text:
+                _save_explanation(saved, text)
+        except Exception:
             logger.exception("CodeQL(CodeQL): get_details stream failed")
-            yield f"data: {json.dumps({'error': 'Unable to generate details right now.'})}\n\n"
+            yield _event(error="Unable to generate details right now.")
 
-    return StreamingResponse(generate(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return StreamingResponse(generate(), **_STREAM)
+
 
 @app.post("/chat")
 async def chat(req: ChatRequest):
     """
     Answers a chat message about the selected node, streaming the same events as
-    /get-details. The prompt holds the node's source, up to 3 callers and 1
-    callee, and the last 12 messages.
+    /get-details. If the question is about a flow, `chain` has the calls around
+    the node, which the answer is based on. See chat_prompt().
     """
     def generate():
         if not _is_ollama_alive():
-            yield f"data: {json.dumps({'error': 'Ollama is not running.'})}\n\n"
+            yield _event(error="Ollama is not running.")
             return
         try:
-            ctx = req.context
-
-            if not ctx.get('nodeId'):
-                yield f"data: {json.dumps({'error': 'Select a node in the graph to start chatting.'})}\n\n"
+            if not req.context.get("nodeId"):
+                yield _event(error="Select a node in the graph to start chatting.")
                 return
+            shown = {}
 
-            node_label = ctx.get('nodeLabel', 'Unknown')
-            node_type  = ctx.get('nodeType', 'Unknown')
-            file_path  = ctx.get('filePath', 'Unknown')
-            code       = ctx.get('code', '')
+            def build(budget):
+                nonlocal shown
+                messages, shown = chat_prompt(_graph(), req.context, req.messages, budget)
+                return _payload(messages, MAX_ANSWER, temperature=0.3, top_p=0.6)
 
-            ext = file_path.rsplit('.', 1)[-1].lower() if '.' in file_path else ''
-            EXT_LANG = {
-                'py': 'python', 'js': 'javascript', 'jsx': 'javascript',
-                'ts': 'typescript', 'tsx': 'typescript', 'rs': 'rust',
-                'go': 'go', 'java': 'java', 'cs': 'csharp',
-                'cpp': 'cpp', 'c': 'c', 'rb': 'ruby', 'php': 'php',
-            }
-            lang = EXT_LANG.get(ext, ext or 'text')
-
-            MAX_CALLER_SNIPPETS = 3
-            MAX_CALLEE_SNIPPETS = 1
-            MAX_SNIPPET_CHARS   = 1500
-
-            node_id = ctx.get('nodeId', '')
-
-            def _get_lang_for_node(nid: str) -> str:
-                """The language to mark a node's code block with."""
-                node_obj = _nodes_by_id.get(nid, {})
-                np = node_obj.get('path', '') or ''
-                ne = np.rsplit('.', 1)[-1].lower() if '.' in np else ''
-                return EXT_LANG.get(ne, ne or 'text')
-
-            def _format_snippet(nid: str, role: str) -> str:
-                """A Markdown section with the source of one caller or callee."""
-                node_obj = _nodes_by_id.get(nid)
-                if not node_obj:
-                    return ''
-                body = (node_obj.get('code') or '')[:MAX_SNIPPET_CHARS]
-                if not body:
-                    return ''
-                label  = node_obj.get('label', nid)
-                npath  = node_obj.get('path', '')
-                nlang  = _get_lang_for_node(nid)
-                return (
-                    f"\n### `{label}` — {npath}\n"
-                    f"```{nlang}\n{body}\n```\n"
-                )
-
-            raw_callers = list(reverse_call_graph.get(node_id, []))
-            # Callers in the same file first, then the ones that call the most
-            def _caller_priority(cid: str):
-                is_same_file = 1 if file_path in cid else 0
-                degree = len(call_graph.get(cid, []))
-                return (-is_same_file, -degree)
-            raw_callers.sort(key=_caller_priority)
-            selected_callers = raw_callers[:MAX_CALLER_SNIPPETS]
-
-            raw_callees = list(call_graph.get(node_id, []))
-            selected_callees = raw_callees[:MAX_CALLEE_SNIPPETS]
-
-            caller_text = ''
-            if selected_callers:
-                caller_text = (
-                    '\n## Caller Context\n\n'
-                    'The following functions directly invoke the selected function.\n'
-                    'These are provided as supporting evidence to help infer the selected function\'s '
-                    'role, expected inputs, assumptions, and intended behavior.\n'
-                    'Use this context to improve reasoning about the selected function.\n'
-                    'Do not analyze these functions independently unless the user\'s question is specifically about them.\n'
-                )
-                for cid in selected_callers:
-                    caller_text += _format_snippet(cid, 'caller')
-
-            callee_text = ''
-            if selected_callees:
-                callee_text = (
-                    '\n## Callee Context\n\n'
-                    'The following functions are directly invoked by the selected function.\n'
-                    'These are provided as supporting evidence to help understand the selected function\'s '
-                    'dependencies and implementation.\n'
-                    'Use this context when it helps explain the selected function.\n'
-                    'Do not analyze these functions independently unless the user\'s question is specifically about them.\n'
-                )
-                for ceid in selected_callees:
-                    callee_text += _format_snippet(ceid, 'callee')
-
-            neighbors_text = ''
-            raw_neighbors = ctx.get('neighbors', [])
-            if isinstance(raw_neighbors, dict):
-                # Sent while a call graph is open
-                perspective = raw_neighbors.get('perspective', 'unknown')
-                nodes_list  = raw_neighbors.get('nodes', [])
-                neighbors_text = f"\n## Graph Context ({perspective} call graph)\n"
-                neighbors_text += '\n'.join(f'- `{n}`' for n in nodes_list[:15])
-
-            system_prompt = (
-                f"{CHAT_RULES}\n---\n\n"
-                f"# Selected {node_type.capitalize()}\n\n"
-                f"**Name:** `{node_label}`\n\n"
-                f"**File:** `{file_path}`\n"
-            )
-
-            if code:
-                system_prompt += (
-                    f"\n# Source Code\n\n"
-                    f"```{lang}\n{code}\n```\n"
-                )
-
-            system_prompt += neighbors_text
-            system_prompt += caller_text
-            system_prompt += callee_text
-
-            # Shortened before the system prompt is added, so that always stays
-            MAX_HISTORY = 12
-            trimmed_messages = req.messages[-MAX_HISTORY:]
-            messages = [{"role": "system", "content": system_prompt}] + trimmed_messages
-
-
-            payload = {
-                "model": MODEL,
-                "keep_alive": KEEP_ALIVE,
-                "messages": messages,
-                "stream": True,
-                "options": {
-                    "temperature": 0.3,
-                    "top_p": 0.6,
-                    "num_ctx": NUM_CTX,
-                    "num_predict": MAX_ANSWER
-                }
-            }
-
-
-            with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=300) as r:
-                for line in r.iter_lines():
-                    if line:
-                        chunk = json.loads(line)
-                        if chunk.get("error"):
-                            yield f"data: {json.dumps({'error': chunk['error']})}\n\n"
-                            return
-                        token = chunk.get("message", {}).get("content", "")
-                        if token:
-                            yield f"data: {json.dumps({'content': token})}\n\n"
-                        if chunk.get("done"):
-                            break
-            yield f"data: {json.dumps({'done': True})}\n\n"
-        except Exception as e:
+            attempts = _fit(build, MAX_ANSWER)
+            payload = next(attempts)
+            if any(shown.values()):
+                yield _event(**{k: v for k, v in shown.items() if v})
+            yield from _ask(payload, attempts.send)
+        except Exception:
             logger.exception("CodeQL(CodeQL): chat stream failed")
-            yield f"data: {json.dumps({'error': 'Unable to generate chat response right now.'})}\n\n"
+            yield _event(error="Unable to generate chat response right now.")
 
-    return StreamingResponse(generate(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return StreamingResponse(generate(), **_STREAM)
 
 @app.get("/ollama-status")
 def ollama_status():

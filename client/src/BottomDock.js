@@ -152,6 +152,62 @@ const MD_COMPONENTS = {
   ),
 };
 
+/** Says that code did not fit into the model's context. */
+export function leftOutNote(lines) {
+  return `This is too long for the AI model. ${lines.toLocaleString('en')} lines were left out, so the answer may miss something.`;
+}
+
+/** The calls an answer is based on, from the entry point on. A click selects the function. */
+function CallChain({ rows, onSelectNode }) {
+  // The way to the selected function: the last row of every smaller depth
+  const target = rows.findIndex(row => row.selected);
+  const way = [];
+  for (let i = target; i >= 0; i--) {
+    if (way.length === 0 || rows[i].depth < way[0].depth) way.unshift(rows[i]);
+  }
+  return (
+    <details className="chat-chain">
+      <summary>{way.map(row => row.label).join(' → ')}</summary>
+      {rows.map((row, i) => (
+        <button
+          key={i}
+          className={`chat-chain-row${row.selected ? ' chat-chain-row--selected' : ''}`}
+          style={{ paddingLeft: 8 + row.depth * 14 }}
+          onClick={() => onSelectNode(row.id)}
+          title={row.file}
+        >
+          {row.label}
+          <span className="chat-chain-file">{row.file}</span>
+        </button>
+      ))}
+    </details>
+  );
+}
+
+/** One message. Memoised, or every word of an answer would render all earlier ones. */
+const ChatMessage = React.memo(function ChatMessage({ message, onSelectNode }) {
+  return (
+    <div className={`chat-message ${message.role}`}>
+      <div className="chat-bubble">
+        {message.chain && <CallChain rows={message.chain} onSelectNode={onSelectNode} />}
+        {message.leftOut > 0 && <div className="left-out-note">{leftOutNote(message.leftOut)}</div>}
+        {/* Questions can contain Markdown too, such as pasted code */}
+        {message.role === 'user' ? (
+          <div style={{ whiteSpace: 'pre-wrap' }}>
+            <ReactMarkdown components={MD_COMPONENTS} remarkPlugins={[remarkGfm]}>
+              {message.content}
+            </ReactMarkdown>
+          </div>
+        ) : (
+          <ReactMarkdown components={MD_COMPONENTS} remarkPlugins={[remarkGfm]}>
+            {deLatex(message.content)}
+          </ReactMarkdown>
+        )}
+      </div>
+    </div>
+  );
+});
+
 /** The panel below the graph, with the source viewer and the AI chat. */
 export default function BottomDock({
   dockOpen, dockHeight, dockTab, setDockTab,
@@ -159,7 +215,7 @@ export default function BottomDock({
   openDocument, setOpenDocument,
   chatMessages, setChatMessages,
   chatInput, setChatInput,
-  chatLoading, sendChatMessage,
+  chatLoading, sendChatMessage, onSelectNode,
   ollamaNotice, onStartOllama, onDismissOllamaNotice,
   chatContextNode, setChatContextNode,
   selected,
@@ -379,22 +435,7 @@ export default function BottomDock({
                 </div>
               ) : (
                 chatMessages.map((msg, i) => (
-                  <div key={i} className={`chat-message ${msg.role}`}>
-                    <div className="chat-bubble">
-                      {/* Questions can contain Markdown too, such as pasted code */}
-                      {msg.role === 'user' ? (
-                        <div style={{ whiteSpace: 'pre-wrap' }}>
-                          <ReactMarkdown components={MD_COMPONENTS} remarkPlugins={[remarkGfm]}>
-                            {msg.content}
-                          </ReactMarkdown>
-                        </div>
-                      ) : (
-                        <ReactMarkdown components={MD_COMPONENTS} remarkPlugins={[remarkGfm]}>
-                          {deLatex(msg.content)}
-                        </ReactMarkdown>
-                      )}
-                    </div>
-                  </div>
+                  <ChatMessage key={i} message={msg} onSelectNode={onSelectNode} />
                 ))
               )}
 

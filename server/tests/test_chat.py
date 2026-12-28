@@ -153,3 +153,36 @@ def test_only_the_latest_node_is_explained(ollama, explain):
     assert read(passed) == []
     assert read(latest)[-1] == {"done": True}
     assert len(ollama) == 1
+
+
+def test_a_prompt_that_is_too_long_is_shortened_not_cut(explain, monkeypatch):
+    explain.source.write_text("def add(a, b):\n" + "    x = 1  # some filler\n" * 3000)
+    explain.scan()
+    sizes = []
+
+    class Answer:
+        def __init__(self, line):
+            self.line = line
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def iter_lines(self):
+            return [self.line]
+
+    def post(url, json, **_):
+        assert json["truncate"] is False
+        sizes.append(sum(len(m["content"]) for m in json["messages"]))
+        if len(sizes) < 3:
+            return Answer(b'{"error": "request (%d tokens) exceeds the available context size (%d tokens)"}'
+                          % (main.NUM_CTX * 2, main.NUM_CTX))
+        return Answer(b'{"message": {"content": "It adds."}, "done": true}')
+
+    monkeypatch.setattr(main.requests, "post", post)
+    events = read(explain())
+    assert events[0]["left_out"] > 0
+    assert events[1:] == [{"content": "It adds."}, {"done": True}]
+    assert sizes[0] > 1.5 * sizes[1] > 2 * sizes[2]

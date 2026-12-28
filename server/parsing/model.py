@@ -93,6 +93,6 @@ class FileGraph:
             stack.extend(reversed(children.get(node["id"], [])))
 
         for node in ordered:
-            node["refs"] = sorted(set(node["refs"]))
+            node["refs"] = list(dict.fromkeys(node["refs"]))  # in source order
         links = [{"source": n["parent"], "target": n["id"]} for n in ordered]
         return ordered, links

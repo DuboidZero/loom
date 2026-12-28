@@ -183,7 +183,7 @@ def parse_regex_structure(source: str, lang_key: str, graph: FileGraph) -> None:
             code = extractor(source, match.start())
             line = source.count('\n', 0, match.start()) + 1
             symbol = graph.add(node_type, name, graph.root, code, line, line + code.count('\n'))
-            symbol.node["refs"].extend(set(_IDENTIFIER.findall(code)) - {name})
+            symbol.node["refs"].extend(i for i in _IDENTIFIER.findall(code) if i != name)
 
 # Languages without a tree-sitter definition
 _REGEX_LANGS = {
