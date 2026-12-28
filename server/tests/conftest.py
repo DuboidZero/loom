@@ -44,7 +44,7 @@ def no_real_ollama(monkeypatch):
 
 @pytest.fixture
 def parse(tmp_path):
-    import main
+    from parsing import parse_file_structure
 
     def run(**sources):
         """parse(a_py='...') writes a.py; use `__` for folders."""
@@ -54,7 +54,7 @@ def parse(tmp_path):
             path = tmp_path / f"{stem.replace('__', '/')}.{ext}"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source, encoding="utf-8")
-            n, l = main.parse_file_structure(str(path), str(tmp_path))
+            n, l = parse_file_structure(str(path), str(tmp_path))
             nodes += n
             links += l
         parsed = Parsed(nodes, links)

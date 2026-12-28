@@ -53,3 +53,13 @@ def test_calls_are_capped_also_when_reopened(tmp_path, monkeypatch):
     assert again.background is None
     assert [len(json.loads(r.body)["links"]) for r in (first, again)] == [1, 1]
     assert sum(l.get("type") == "call" for l in main.all_links) == 2
+
+
+def test_workers_give_the_same_graph_as_one_process(tmp_path, monkeypatch):
+    for i in range(12):
+        (tmp_path / f"m{i}.py").write_text(f"def f{i}(): pass\n" * (i % 5 + 1))
+    files = main._collect_files(str(tmp_path))
+    alone = main._parse_files(files)
+    monkeypatch.setattr(main, "MIN_BYTES_FOR_WORKERS", 0)
+    assert main._parse_files(files) == alone
+    assert [nodes[0]["path"] for nodes, _ in alone] == [main.os.path.basename(path) for path, _ in files]
