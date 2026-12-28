@@ -1,5 +1,6 @@
 """Opening a repository and exporting it, as the window does."""
 import asyncio
+import json
 
 import main
 
@@ -32,3 +33,9 @@ def test_export_of_a_file_holds_what_is_in_it(tmp_path, monkeypatch):
 
     assert {n["name"] for n in export("function:b.py:three")["nodes"]} == {"three"}
     assert {n["name"] for n in export()["nodes"]} == {"one", "two", "three"}
+
+
+def test_scan_returns_the_graph_without_source(tmp_path, monkeypatch):
+    graph = json.loads(scan(tmp_path, monkeypatch, a_py="def one():\n    pass\n").body)
+    assert [n["id"] for n in graph["nodes"]] == ["repo-root", "file:a.py", "function:a.py:one"]
+    assert not any("code" in n for n in graph["nodes"])

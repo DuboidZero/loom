@@ -317,6 +317,14 @@ def _lean(nodes: list) -> list:
     return [{k: v for k, v in n.items() if k not in ("code", "refs")} for n in nodes]
 
 
+def _graph_response(nodes: list, links: list) -> JSONResponse:
+    """
+    A graph for the renderer. Returned as a finished response, since FastAPI
+    would otherwise check every value of what is plain data already.
+    """
+    return JSONResponse({"nodes": _lean(nodes), "links": links})
+
+
 def _link_calls(nodes: list) -> list:
     """Resolves call links, then drops the reference lists they came from."""
     links = resolve_calls(nodes)
@@ -638,7 +646,7 @@ async def map_repo(path: str):
         for k, v in cached["scc_members"].items():
             scc_members[int(k)] = v
         _rebuild_nodes_by_id()
-        return {"nodes": _lean(all_nodes), "links": all_links}
+        return _graph_response(all_nodes, all_links)
 
     print(f"Loom: Cache MISS — full scan of {len(file_paths)} files")
 
@@ -681,7 +689,7 @@ async def map_repo(path: str):
     if len(call_links) > MAX_FRONTEND_LINKS:
         print(f"Loom: Capping call links {len(call_links)} -> {MAX_FRONTEND_LINKS} for frontend")
         call_links = call_links[:MAX_FRONTEND_LINKS]
-    return {"nodes": _lean(local_all_nodes), "links": struct_links + call_links}
+    return _graph_response(local_all_nodes, struct_links + call_links)
 
 
 def detect_sccs(cg: dict) -> tuple:
