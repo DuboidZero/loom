@@ -127,8 +127,10 @@ if not OLLAMA_BASE.startswith("http"):
 
 OLLAMA_URL = f"{OLLAMA_BASE}/api/chat"
 MODEL = "qwen2.5-coder:7b"  # also in client/src/OllamaInstaller.js, which installs it
-# The same in every request: Ollama loads the model again when this changes
-NUM_CTX = 8192
+# How many tokens a prompt and its answer may take together. The same in every
+# request: Ollama loads the model again when this changes. A prompt that does not
+# fit silently loses all but the end, down to half of this size.
+NUM_CTX = 16384
 # Ollama unloads an idle model after 5 minutes by default, and loading it again
 # takes about 20 seconds
 KEEP_ALIVE = "30m"
