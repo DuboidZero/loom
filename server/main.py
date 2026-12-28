@@ -644,8 +644,15 @@ async def map_repo(path: str):
 
     if file_paths:
         num_workers = min(cpu_count(), len(file_paths))
+        # Largest first and one at a time, so huge files are not left waiting
+        # behind each other. The results go back into the original order.
+        by_size = sorted(range(len(file_paths)), reverse=True,
+                         key=lambda i: os.path.getsize(file_paths[i][0]))
+        results = [None] * len(file_paths)
         with Pool(processes=num_workers) as pool:
-            results = pool.map(process_file_wrapper, file_paths)
+            parsed = pool.imap(process_file_wrapper, [file_paths[i] for i in by_size])
+            for i, result in zip(by_size, parsed):
+                results[i] = result
 
         for n, l in results:
             local_all_nodes.extend(n)
