@@ -34,6 +34,14 @@ class Parsed:
         return {(self.short(l["source"]), self.short(l["target"])) for l in resolve_calls(self.nodes)}
 
 
+@pytest.fixture(autouse=True)
+def no_real_ollama(monkeypatch):
+    """Tests must not load or unload the model of the person running them."""
+    import main
+    monkeypatch.setattr(main, "OLLAMA_BASE", "http://127.0.0.1:9")
+    monkeypatch.setattr(main, "OLLAMA_URL", "http://127.0.0.1:9/api/chat")
+
+
 @pytest.fixture
 def parse(tmp_path):
     import main

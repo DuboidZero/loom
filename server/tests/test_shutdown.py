@@ -20,6 +20,7 @@ def test_backend_stops_when_its_window_disappears():
         return
     code = "import main, time; main._exit_with_window(); time.sleep(30)"
     process = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
+                               env={**os.environ, "OLLAMA_HOST": "127.0.0.1:9"},
                                cwd=os.path.dirname(main.__file__))
     process.stdin.close()
     assert process.wait(timeout=20) == 0

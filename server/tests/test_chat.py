@@ -62,3 +62,22 @@ def test_chat_says_when_ollama_is_off(monkeypatch):
     events = read(asyncio.run(main.chat(main.ChatRequest(messages=[], context={}))))
     # The chat window looks for these words to offer starting Ollama
     assert "Ollama is not running" in events[0]["error"]
+
+
+def test_model_is_loaded_while_a_workspace_is_open(ollama, tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "CACHE_DIR", str(tmp_path / "cache"))
+    (tmp_path / "a.py").write_text("def add(a, b): return a + b")
+
+    asyncio.run(main.map_repo(str(tmp_path)))
+    read(asyncio.run(main.chat(main.ChatRequest(
+        messages=[{"role": "user", "content": "What does it do?"}],
+        context={"nodeId": "function:a.py:add", "nodeLabel": "add"}))))
+    asyncio.run(main.close_workspace())
+    main._model_queue.submit(int).result(timeout=5)  # everything before it is done
+
+    load, unload = [r for r in ollama if "messages" not in r]
+    question = next(r for r in ollama if "messages" in r)
+    assert load["keep_alive"] == question["keep_alive"] == main.KEEP_ALIVE
+    assert unload["keep_alive"] == 0
+    # Another size would make Ollama load the model again
+    assert load["options"]["num_ctx"] == question["options"]["num_ctx"]

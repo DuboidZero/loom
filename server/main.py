@@ -8,6 +8,7 @@ is one open repository at a time.
 """
 import os, re, ast, json, shutil, requests, nbformat, stat, time, sys, hashlib, logging, threading
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import git 
 from parsing import FileGraph, parse_python, parse_treesitter, resolve_calls, supports
@@ -120,6 +121,11 @@ if not OLLAMA_BASE.startswith("http"):
 
 OLLAMA_URL = f"{OLLAMA_BASE}/api/chat"
 MODEL = "qwen2.5-coder:7b"  # also in client/src/OllamaInstaller.js, which installs it
+# The same in every request: Ollama loads the model again when this changes
+NUM_CTX = 8192
+# Ollama unloads an idle model after 5 minutes by default, and loading it again
+# takes about 20 seconds
+KEEP_ALIVE = "30m"
 
 # Dependencies, build output and tool folders: never the user's own code
 IGNORE_DIRS = {
@@ -314,6 +320,25 @@ def _is_ollama_alive() -> bool:
         return r.status_code == 200
     except Exception:
         return False
+
+
+def _use_model(load: bool, timeout: float = 120) -> None:
+    """
+    Loads the model, so the first question does not wait for it, or unloads it
+    to free the graphics memory. Does nothing if Ollama is not running.
+    """
+    try:
+        requests.post(f"{OLLAMA_BASE}/api/generate", timeout=(2, timeout), json={
+            "model": MODEL,
+            "keep_alive": KEEP_ALIVE if load else 0,
+            "options": {"num_ctx": NUM_CTX},
+        })
+    except requests.RequestException:
+        pass
+
+
+# Loading and unloading in the background, one at a time and in order
+_model_queue = ThreadPoolExecutor(max_workers=1)
 
 
 # Fields of a node that the window never reads
@@ -656,6 +681,7 @@ async def map_repo(path: str):
         scc_map = cached["scc_map"]
         scc_members = {int(k): v for k, v in cached["scc_members"].items()}
         _rebuild_nodes_by_id()
+        _model_queue.submit(_use_model, True)
         return _graph_response(all_nodes, all_links)
 
     print(f"Loom: Cache MISS — full scan of {len(file_paths)} files")
@@ -686,6 +712,7 @@ async def map_repo(path: str):
     scc_map, scc_members = detect_sccs(call_graph)
     _rebuild_nodes_by_id()
 
+    _model_queue.submit(_use_model, True)
     response = _graph_response(local_all_nodes, all_links)
     # The window does not have to wait for the cache
     response.background = BackgroundTask(
@@ -1297,6 +1324,7 @@ async def get_details(req: DetailRequest):
 
             payload = {
                 "model": MODEL,
+                "keep_alive": KEEP_ALIVE,
                 "messages": [
                     {"role": "system", "content": (
                         "You are a code analysis assistant. Explain code based ONLY on what is explicitly visible in the provided source. "
@@ -1309,7 +1337,7 @@ async def get_details(req: DetailRequest):
                 "options": {
                     "temperature": 0.2,
                     "top_p": 0.5,
-                    "num_ctx": 8192,
+                    "num_ctx": NUM_CTX,
                     "num_predict": -1
                 }
             }
@@ -1534,12 +1562,13 @@ async def chat(req: ChatRequest):
 
             payload = {
                 "model": MODEL,
+                "keep_alive": KEEP_ALIVE,
                 "messages": messages,
                 "stream": True,
                 "options": {
                     "temperature": 0.3,
                     "top_p": 0.6,
-                    "num_ctx": 8192,
+                    "num_ctx": NUM_CTX,
                     "num_predict": -1
                 }
             }
@@ -1573,7 +1602,8 @@ def ollama_status():
 @app.post("/close-workspace")
 async def close_workspace():
     """
-    Forgets the open repository and deletes its temporary GitHub clone.
+    Forgets the open repository, unloads the AI model and deletes the temporary
+    GitHub clone.
     Cached graphs are kept, so reopening it is instant.
     """
     global call_graph, reverse_call_graph, all_nodes, all_links, scc_map, scc_members, _nodes_by_id, current_repo_path
@@ -1585,6 +1615,7 @@ async def close_workspace():
     scc_members = {}
     _nodes_by_id = {}
     current_repo_path = ""
+    _model_queue.submit(_use_model, False)
     try:
         force_rmtree(TEMP_REPO_DIR)
     except OSError:
@@ -1683,8 +1714,13 @@ def shutdown(parent: int):
     """
     if parent != os.getppid():
         return {"status": "not yours"}
-    threading.Timer(0.1, os._exit, (0,)).start()
+    threading.Timer(0.1, _exit).start()
     return {"status": "ok"}
+
+def _exit() -> None:
+    """Ends the backend at once, without leaving the model in graphics memory."""
+    _use_model(False, timeout=1)
+    os._exit(0)
 
 def _exit_with_window() -> None:
     """Also stops if the window crashes: its end of our input then closes."""
@@ -1692,7 +1728,7 @@ def _exit_with_window() -> None:
         if stat.S_ISFIFO(os.fstat(0).st_mode):
             while os.read(0, 1024):
                 pass
-            os._exit(0)
+            _exit()
     except OSError:
         pass
 
@@ -1703,3 +1739,4 @@ if __name__ == "__main__":
     if getattr(sys, "frozen", False) and os.name == "posix":
         threading.Thread(target=_exit_with_window, daemon=True).start()
     uvicorn.run(app, host="127.0.0.1", port=PORT)
+    _use_model(False, timeout=1)  # stopped from a terminal
