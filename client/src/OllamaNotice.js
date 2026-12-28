@@ -1,4 +1,4 @@
-/** Automatic chat message for when Ollama cannot answer, with what to do. */
+/** Shown in the chat and the side panel when Ollama cannot answer, with what to do. */
 import React from 'react';
 import { MODEL_NAME } from './OllamaInstaller';
 

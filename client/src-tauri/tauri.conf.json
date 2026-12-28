@@ -35,5 +35,16 @@
     "externalBin": [
       "binaries/loom-backend"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMyQkYxMjc1MTM2ODM3OUIKUldTYk4yZ1RkUksvd3N0VFAzT3ZLZzk0WXZEQmFEQkpuNnE0ZVlFV3ZGYXMraWRsNGtZajg2M2sK",
+      "endpoints": [
+        "https://github.com/DuboidZero/loom/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

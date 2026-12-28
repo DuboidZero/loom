@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useCallback } from 'react';
+import React, { useRef, useEffect, useCallback, useState } from 'react';
 import Editor, { loader } from '@monaco-editor/react';
 import ReactMarkdown from 'react-markdown';
 import OllamaNotice from './OllamaNotice';
@@ -152,6 +152,117 @@ const MD_COMPONENTS = {
   ),
 };
 
+/** Says that code did not fit into the model's context. */
+export function leftOutNote(lines) {
+  return `This is too long for the AI model. ${lines.toLocaleString('en')} lines were left out, so the answer may miss something.`;
+}
+
+/** The calls an answer is based on, from the entry point on. A click selects the function. */
+function CallChain({ rows, onSelectNode }) {
+  // The way to the selected function: the last row of every smaller depth
+  const target = rows.findIndex(row => row.selected);
+  const way = [];
+  for (let i = target; i >= 0; i--) {
+    if (way.length === 0 || rows[i].depth < way[0].depth) way.unshift(rows[i]);
+  }
+  return (
+    <details className="chat-chain">
+      <summary>{way.map(row => row.label).join(' → ')}</summary>
+      {rows.map((row, i) => (
+        <button
+          key={i}
+          className={`chat-chain-row${row.selected ? ' chat-chain-row--selected' : ''}`}
+          style={{ paddingLeft: 8 + row.depth * 14 }}
+          onClick={() => onSelectNode(row.id)}
+          title={row.file}
+        >
+          {row.label}
+          <span className="chat-chain-file">{row.file}</span>
+        </button>
+      ))}
+    </details>
+  );
+}
+
+function IconButton({ title, onClick, children }) {
+  return (
+    <button className="chat-action" title={title} aria-label={title} onClick={onClick}>
+      <svg
+        width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+        strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round"
+      >
+        {children}
+      </svg>
+    </button>
+  );
+}
+
+/** Copies an answer as Markdown, and shows a check mark for a moment. */
+function CopyButton({ text }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return undefined;
+    const timer = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+    } catch (e) {
+      console.warn('Could not copy the answer:', e);
+    }
+  };
+  return (
+    <IconButton title={copied ? 'Copied' : 'Copy'} onClick={copy}>
+      {copied
+        ? <path d="M3 8.5l3.5 3.5L13 5" />
+        : <path d="M6 6h7v7H6zM10 6V3H3v7h3" />}
+    </IconButton>
+  );
+}
+
+/** One message. Memoised, or every word of an answer would render all earlier ones. */
+const ChatMessage = React.memo(function ChatMessage({
+  message, onSelectNode, isLast, isWriting, onRegenerate, onToggleDetail,
+}) {
+  return (
+    <div className={`chat-message ${message.role}`}>
+      <div className="chat-bubble">
+        {message.chain && <CallChain rows={message.chain} onSelectNode={onSelectNode} />}
+        {message.leftOut > 0 && <div className="left-out-note">{leftOutNote(message.leftOut)}</div>}
+        {/* Questions can contain Markdown too, such as pasted code */}
+        {message.role === 'user' ? (
+          <div style={{ whiteSpace: 'pre-wrap' }}>
+            <ReactMarkdown components={MD_COMPONENTS} remarkPlugins={[remarkGfm]}>
+              {message.content}
+            </ReactMarkdown>
+          </div>
+        ) : (
+          <ReactMarkdown components={MD_COMPONENTS} remarkPlugins={[remarkGfm]}>
+            {deLatex(message.content)}
+          </ReactMarkdown>
+        )}
+      </div>
+      {message.role === 'assistant' && !isWriting && (
+        <div className="chat-actions">
+          <CopyButton text={message.content} />
+          {isLast && (
+            <>
+              <IconButton title="Answer again" onClick={onRegenerate}>
+                <path d="M13 8a5 5 0 1 1-1.6-3.7M13 2v3h-3" />
+              </IconButton>
+              <IconButton title={message.detailed ? 'Shorter answer' : 'More detail'} onClick={onToggleDetail}>
+                {message.detailed ? <path d="M3 6h10M3 10h6" /> : <path d="M3 3h10M3 6.5h10M3 10h5M12 9v5M9.5 11.5h5" />}
+              </IconButton>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
 /** The panel below the graph, with the source viewer and the AI chat. */
 export default function BottomDock({
   dockOpen, dockHeight, dockTab, setDockTab,
@@ -159,7 +270,7 @@ export default function BottomDock({
   openDocument, setOpenDocument,
   chatMessages, setChatMessages,
   chatInput, setChatInput,
-  chatLoading, sendChatMessage,
+  chatLoading, sendChatMessage, onSelectNode, onRegenerate, onToggleDetail,
   ollamaNotice, onStartOllama, onDismissOllamaNotice,
   chatContextNode, setChatContextNode,
   selected,
@@ -379,22 +490,12 @@ export default function BottomDock({
                 </div>
               ) : (
                 chatMessages.map((msg, i) => (
-                  <div key={i} className={`chat-message ${msg.role}`}>
-                    <div className="chat-bubble">
-                      {/* Questions can contain Markdown too, such as pasted code */}
-                      {msg.role === 'user' ? (
-                        <div style={{ whiteSpace: 'pre-wrap' }}>
-                          <ReactMarkdown components={MD_COMPONENTS} remarkPlugins={[remarkGfm]}>
-                            {msg.content}
-                          </ReactMarkdown>
-                        </div>
-                      ) : (
-                        <ReactMarkdown components={MD_COMPONENTS} remarkPlugins={[remarkGfm]}>
-                          {deLatex(msg.content)}
-                        </ReactMarkdown>
-                      )}
-                    </div>
-                  </div>
+                  <ChatMessage
+                    key={i} message={msg} onSelectNode={onSelectNode}
+                    isLast={i === chatMessages.length - 1}
+                    isWriting={chatLoading && i === chatMessages.length - 1}
+                    onRegenerate={onRegenerate} onToggleDetail={onToggleDetail}
+                  />
                 ))
               )}
 

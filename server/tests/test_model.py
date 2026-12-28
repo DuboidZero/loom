@@ -14,4 +14,4 @@ def test_setup_screen_installs_the_model_the_backend_uses():
 
 def test_every_part_uses_the_same_port():
     assert f":{main.PORT}'" in (ROOT / "client/src/api.js").read_text(encoding="utf-8")
-    assert f"BACKEND_PORT: u16 = {main.PORT};" in (ROOT / "client/src-tauri/src/lib.rs").read_text(encoding="utf-8")
+    assert f"PORT: u16 = {main.PORT};" in (ROOT / "client/src-tauri/src/backend.rs").read_text(encoding="utf-8")

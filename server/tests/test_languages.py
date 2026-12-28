@@ -2,7 +2,7 @@
 import pytest
 
 from parsing.languages import LANGUAGES
-from parsing import supports
+from parsing.treesitter import supports
 
 CASES = {}
 

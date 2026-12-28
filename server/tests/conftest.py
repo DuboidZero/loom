@@ -1,4 +1,5 @@
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -34,9 +35,22 @@ class Parsed:
         return {(self.short(l["source"]), self.short(l["target"])) for l in resolve_calls(self.nodes)}
 
 
+@pytest.fixture(autouse=True)
+def no_real_ollama(monkeypatch):
+    """Tests must not load or unload the model of the person running them."""
+    import main
+    monkeypatch.setattr(main, "OLLAMA_BASE", "http://127.0.0.1:9")
+    monkeypatch.setattr(main, "OLLAMA_URL", "http://127.0.0.1:9/api/chat")
+    # Its own queue, or requests of an earlier test arrive late in this one
+    queue = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(main, "_model_queue", queue)
+    yield
+    queue.shutdown(wait=False, cancel_futures=True)
+
+
 @pytest.fixture
 def parse(tmp_path):
-    import main
+    from parsing import parse_file_structure
 
     def run(**sources):
         """parse(a_py='...') writes a.py; use `__` for folders."""
@@ -46,7 +60,7 @@ def parse(tmp_path):
             path = tmp_path / f"{stem.replace('__', '/')}.{ext}"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source, encoding="utf-8")
-            n, l = main.parse_file_structure(str(path), str(tmp_path))
+            n, l = parse_file_structure(str(path), str(tmp_path))
             nodes += n
             links += l
         parsed = Parsed(nodes, links)

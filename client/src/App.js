@@ -1,24 +1,29 @@
-import React, { Suspense, useMemo, useState, useEffect, useRef, useCallback } from "react";
+import React, { Suspense, useMemo, useState, useEffect, useRef, useCallback, useLayoutEffect } from "react";
 import { Canvas, useThree } from "@react-three/fiber";
-import { CameraControls, Text, PerspectiveCamera, Line, Float, ContactShadows, Billboard, Html } from "@react-three/drei";
+import { CameraControls, PerspectiveCamera, Line, Float, ContactShadows, Billboard, Html } from "@react-three/drei";
 import { invoke } from "@tauri-apps/api/core";
 import { save, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { API } from './api';
 import { applyFilters, DEFAULT_FILTER_STATE } from "./filters";
 import { createLayout, layoutCallGraph, uniqueNodes } from "./graphData";
-import { HIDDEN_BY_DEFAULT, LANGUAGES, NODE_TYPES, extensionOf, isCallable, isSymbol, syntaxOf } from "./nodeTypes";
+import { HIDDEN_BY_DEFAULT, isCallable, isSymbol, nodeColorOf, syntaxOf } from "./nodeTypes";
 import OllamaInstaller, { checkOllamaInstalled } from './OllamaInstaller';
-import GitInstaller from './GitInstaller';
+import OllamaNotice from './OllamaNotice';
+import { prepareGit } from './prepareGit';
+import { UpdateButton, UpdateSettings, useUpdates } from './Updates';
 import WelcomeScreen, { saveRecentWorkspace } from './WelcomeScreen';
+import Label from './Label';
+import LargeGraph from './LargeGraph';
 import Sidebar from './Sidebar';
 import ReactMarkdown from 'react-markdown';
 import logo from './logo.png';
-import labelFont from './fonts/NotoSans-Regular.ttf';
-import BottomDock from './BottomDock';
+import BottomDock, { leftOutNote } from './BottomDock';
 
 const LAST_WORKSPACE_KEY = 'loom_last_workspace';
 const OLLAMA_OFFLINE = 'Ollama is not running'; // how the backend says so
+const MODEL_MISSING = /model .*not found/i;      // and how Ollama does
+const NOTHING_SKIPPED = { count: 0, paths: [] };
 const CALL_PANEL_WIDTH = 'min(400px, 50%)';
 
 /** True for a github.com address, with or without `https://` in front. */
@@ -42,6 +47,7 @@ function escapeXml(text) {
 
 /** The menu bar along the top, with the dialog for cloning from GitHub. */
 function TopMenuBar({
+  updates,
   hasWorkspace, workspaceName,
   onOpenFolder, onOpenGithub, onCloseWorkspace,
   view, callPerspective, setCallPerspective,
@@ -189,9 +195,11 @@ function TopMenuBar({
 
         {loading && (
           <span style={{ fontSize: 11, color: '#666', paddingRight: 12, fontFamily: 'var(--font-mono)', animation: 'pulse 1.5s infinite' }}>
-            Scanning...
+            {loading}
           </span>
         )}
+
+        <UpdateButton updates={updates} />
 
         <div className="top-menubar__item">
           <button
@@ -236,14 +244,6 @@ function TopMenuBar({
       )}
     </>
   );
-}
-
-/**
- * Text in the 3D scene. It uses a font that ships with Loom: the default one is
- * downloaded, and the whole interface waits for it, forever when offline.
- */
-function Label(props) {
-  return <Text font={labelFont} {...props} />;
 }
 
 /** Resolves once the backend answers. It starts together with the window. */
@@ -292,6 +292,7 @@ function CallGraphCamera({ width, depth }) {
 function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, dockOpen }) {
   const controls = useRef();
   const aspect = useThree(state => state.size.width / state.size.height);
+  const invalidate = useThree(state => state.invalidate);
   useEffect(() => {
     // The controls do not exist until the scene is drawn once, for example
     // right after returning from the call graph
@@ -307,16 +308,100 @@ function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, doc
       } else if (!selected) {
         const defaultDistance = sphereRadius * 3.5;
         const defaultHeight   = sphereRadius * 2;
-        controls.current?.setLookAt(0, defaultHeight, defaultDistance, 0, 0, 0, true);
+        const glide = Object.keys(layout).length > 0; // nobody sees it in an empty graph
+        controls.current?.setLookAt(0, defaultHeight, defaultDistance, 0, 0, 0, glide);
       }
+      invalidate(); // large graphs are only drawn on demand
     });
     return () => cancelAnimationFrame(rafId);
-  }, [selected, layout, reach, aspect, sphereRadius, focusSignal, dockOpen]);
+  }, [selected, layout, reach, aspect, sphereRadius, focusSignal, dockOpen, invalidate]);
   return <CameraControls ref={controls} makeDefault minDistance={10} maxDistance={sphereRadius * 10} />;
 }
 
+// Up to this many nodes float gently, and each is drawn on its own
+const MAX_SINGLE_NODES = 150;
+const isLarge = (view) => view.nodes.length > MAX_SINGLE_NODES;
+
 /**
- * The whole window: checks that Git and Ollama are there, then shows the
+ * Everything in the main graph; `view` comes from createLayout().view(). It is
+ * memoised, or each key typed in the chat and each word of an answer would
+ * rebuild every sphere and line. Pass callbacks through useStable().
+ */
+const MapScene = React.memo(function MapScene({
+  view, sphereRadius, selected, selectedNodes, onNodeClick, focusSignal, dockOpen,
+}) {
+  const { positions } = view;
+  // Larger groups are seen from further away, so their labels grow with them
+  const labelScale = Math.min(Math.max(view.reach / 20, 1), 1.4);
+  return (
+    <Suspense fallback={null}>
+      <CameraHandler selected={selected} layout={positions} reach={view.reach} sphereRadius={sphereRadius} focusSignal={focusSignal} dockOpen={dockOpen} />
+      <PerspectiveCamera makeDefault position={[0, sphereRadius * 2, sphereRadius * 2.8]} fov={35} far={10000} />
+      <ambientLight intensity={0.15} />
+      <pointLight position={[20, 100, 20]} intensity={2.5} color="#a3ff5c" />
+      {isLarge(view) ? (
+        <LargeGraph
+          view={view} labelScale={labelScale}
+          selected={selected} selectedNodes={selectedNodes} onNodeClick={onNodeClick}
+        />
+      ) : (
+        <>
+          {view.nodes.map(n => {
+            const isMultiSelected = selectedNodes.has(n.id);
+            const nodeColor = nodeColorOf(n, selected);
+
+            return positions[n.id] && (
+              <Float key={`${n.id}-${isMultiSelected}`} position={positions[n.id]} speed={2}>
+                {isMultiSelected && (
+                  <mesh>
+                    <ringGeometry args={[
+                      (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.3,
+                      (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.5,
+                      32
+                    ]} />
+                    <meshBasicMaterial color="#00ffff" transparent opacity={0.8} />
+                  </mesh>
+                )}
+                <mesh onClick={(e) => onNodeClick(e, n)}>
+                  <sphereGeometry args={[n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8]} />
+                  <meshStandardMaterial
+                    color={nodeColor}
+                    emissive={nodeColor}
+                    emissiveIntensity={selected?.id === n.id ? 3 : 1.5}
+                  />
+                </mesh>
+                <Billboard position={[0, 4, 0]}>
+                  <Label fontSize={0.8 * labelScale} color="#e8e8ea">{n.label}</Label>
+                </Billboard>
+              </Float>
+            );
+          })}
+          {view.links.map((l, i) => (
+            <Line
+              key={i}
+              points={[positions[l.source], positions[l.target]]}
+              color={l.type === 'call' ? '#a3ff5c' : '#8a8a96'}
+              lineWidth={l.type === 'call' ? 1.5 : 0.8}
+              transparent
+              opacity={0.65}
+            />
+          ))}
+          <ContactShadows position={[0, -40, 0]} opacity={0.3} scale={200} blur={2.5} far={40} />
+        </>
+      )}
+    </Suspense>
+  );
+});
+
+/** The same function on every render, which always runs the latest `fn`. */
+function useStable(fn) {
+  const latest = useRef(fn);
+  useLayoutEffect(() => { latest.current = fn; });
+  return useCallback((...args) => latest.current(...args), []);
+}
+
+/**
+ * The whole window: checks that Ollama is there, then shows the
  * welcome screen or the open repository. Holds the state that the sidebar, the
  * graphs, the inspectors and the bottom dock share.
  *
@@ -324,9 +409,9 @@ function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, doc
  * either direction). `dialog` is what covers it: 'settings', 'about' or null.
  */
 export default function App() {
-  const [gitReady, setGitReady] = useState(false);
   const [ollamaReady, setOllamaReady] = useState(false);
 
+  const updates = useUpdates();
   const [view, setView] = useState("map");
   const [dialog, setDialog] = useState(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -363,8 +448,10 @@ export default function App() {
   // The open repository
   const [nodes, setNodes] = useState([]);
   const [links, setLinks] = useState([]);
+  const [skipped, setSkipped] = useState(NOTHING_SKIPPED); // what Git ignores
+  const [includeIgnored, setIncludeIgnored] = useState(false);
   const [repoPath, setRepoPath] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(null); // what Loom is busy with, as text
 
   // Raised whenever the workspace changes, so a slow scan cannot fill the
   // graph after it was closed or replaced
@@ -379,6 +466,9 @@ export default function App() {
   const [selected, setSelected] = useState(null);
   const abortRef = useRef(null); // stops the analysis of the previous node
   const [details, setDetails] = useState("");
+  const [leftOut, setLeftOut] = useState(0); // lines the explanation could not take into account
+  const [analysisFailed, setAnalysisFailed] = useState(false); // because of Ollama, see ollamaNotice
+  const [canAnalyse, setCanAnalyse] = useState(false); // nothing is saved for this node yet
 
   // Filters of the main graph
   const [hiddenLangs, setHiddenLangs] = useState(new Set());
@@ -530,51 +620,40 @@ export default function App() {
     return context;
   }, [selected, repoPath, view, nodes.length, callersGraphData, callPerspective, links]);
 
-  /** Sends a question to the AI, with the source of the selected node. */
+  /** Sends a question to the AI, about the selected node. */
   const sendChatMessage = async (msg) => {
     if (!msg.trim() || chatLoading) return;
 
     const context = buildChatContext();
     setChatContextNode(selected);
 
-    // Whole files are left out: they are too large for the model
-    if (selected && selected.type !== 'file' && !context.code) {
-      try {
-        const isGithub = isGithubRepositoryUrl(repoPath);
-        const filePath = isGithub
-          ? (selected.id.split(':')[1] || selected.label)
-          : repoPath.replace(/\\/g, '/') + '/' + (selected.id.split(':')[1] || selected.label);
-        const res = await fetch(`${API}/node-source`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ node_id: selected.id, file_path: filePath })
-        });
-        const data = await res.json();
-        if (data.code) context.code = data.code;
-      } catch (e) {
-        // The question still makes sense without the source
-        console.warn('sendChatMessage: could not fetch source for', selected.id, e);
-      }
-    }
-
     const newMessages = [...chatMessages, { role: 'user', content: msg }];
-    setChatMessages(newMessages);
     setChatInput('');
     await requestAnswer(newMessages, context);
   };
 
-  /** Streams the answer to the last message into the chat. */
-  const requestAnswer = async (messages, context) => {
+  /**
+   * Streams the answer to the last message into the chat. `detailed` asks for a
+   * longer one. An answer keeps its `context`, to be asked again about the same
+   * node, and `other`, its longer or shorter version. `previous` is the answer
+   * it replaces, which comes back if there is no new one.
+   */
+  const requestAnswer = async (messages, context, { detailed = false, other, previous } = {}) => {
+    setChatMessages(messages);
     setOllamaNotice(null);
     setChatLoading(true);
     let answer = '';
-    const showAnswer = (content) => setChatMessages([...messages, { role: 'assistant', content }]);
+    let extras = {}; // `chain` and `left_out`, which come before the answer
+    const showAnswer = (content) => setChatMessages(
+      [...messages, { role: 'assistant', content, context, detailed, other, ...extras }]);
 
     try {
       const res = await fetch(`${API}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages, context })
+        body: JSON.stringify({
+          messages: messages.map(({ role, content }) => ({ role, content })), context, detailed
+        })
       });
       if (!res.ok) throw new Error(`Server returned ${res.status}`);
 
@@ -591,6 +670,7 @@ export default function App() {
           if (!line.startsWith('data: ')) continue;
           const evt = JSON.parse(line.slice(6));
           if (evt.error) throw new Error(evt.error);
+          if (evt.chain || evt.left_out) extras = { chain: evt.chain, leftOut: evt.left_out };
           if (evt.content) {
             answer += evt.content;
             showAnswer(answer);
@@ -599,8 +679,12 @@ export default function App() {
       }
     } catch (e) {
       if (e.message.includes(OLLAMA_OFFLINE)) {
-        setOllamaNotice({ status: await whyOllamaIsOffline(), pending: { messages, context } });
-      } else if (/model .*not found/i.test(e.message)) {
+        if (previous) setChatMessages([...messages, previous]);
+        setOllamaNotice({
+          status: await whyOllamaIsOffline(),
+          pending: { messages, context, options: { detailed, other, previous } },
+        });
+      } else if (MODEL_MISSING.test(e.message)) {
         setOllamaNotice({ status: 'no-model', pending: null });
       } else {
         showAnswer(`${answer}${answer && '\n\n'}**Error:** ${e.message}`);
@@ -609,6 +693,21 @@ export default function App() {
       setChatLoading(false);
     }
   };
+
+  /** Asks the last question again, for a new answer of the same length. */
+  const regenerateAnswer = useStable(() => {
+    const previous = chatMessages.at(-1);
+    const { context, detailed, other } = previous;
+    requestAnswer(chatMessages.slice(0, -1), context, { detailed, other, previous });
+  });
+
+  /** Switches the last answer between short and detailed. Each is only written once. */
+  const toggleAnswerDetail = useStable(() => {
+    const { other, ...previous } = chatMessages.at(-1);
+    const question = chatMessages.slice(0, -1);
+    if (other) setChatMessages([...question, { ...other, other: previous }]);
+    else requestAnswer(question, previous.context, { detailed: !previous.detailed, other: previous, previous });
+  });
 
   /** Why there is no answer from Ollama: 'unreachable', 'stopped' or 'missing'. */
   const whyOllamaIsOffline = async () => {
@@ -641,8 +740,8 @@ export default function App() {
     return () => { closed = true; };
   }, [dockOpen, dockTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  /** Starts Ollama from the chat, then answers the question that needed it. */
-  const startOllamaFromChat = async () => {
+  /** Starts Ollama from the chat or the side panel, then does what needed it. */
+  const startOllamaAndAnswer = async () => {
     const pending = ollamaNotice?.pending;
     setOllamaNotice({ status: 'starting', pending });
     try {
@@ -657,11 +756,15 @@ export default function App() {
       setOllamaNotice({ status: 'failed', pending });
       return;
     }
-    // The side panel gave up on its analysis for the same reason
-    if (selected && details.includes('OLLAMA_OFFLINE')) inspectNode(selected);
-    if (pending) await requestAnswer(pending.messages, pending.context);
+    if (pending) await requestAnswer(pending.messages, pending.context, pending.options);
     else setOllamaNotice({ status: 'ready', pending: null });
+    retryAnalysis();
   };
+
+  // Stable, so it goes by what is selected once Ollama runs
+  const retryAnalysis = useStable(() => {
+    if (analysisFailed && selected) analyse(selected);
+  });
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -1048,7 +1151,7 @@ export default function App() {
         const x = pos[0] + offsetX;
         const y = pos[1] + offsetY;
         const r = n.type === "root" ? 20 : n.type === "file" ? 15 : 12;
-        const color = view === 'callers' ? '#a3ff5c' : (getNodeColor ? getNodeColor(n) : '#a3ff5c');
+        const color = view === 'callers' ? '#a3ff5c' : nodeColorOf(n, selected);
 
         svgContent += `  <circle cx="${x}" cy="${y}" r="${r + 3}" fill="${color}" opacity="0.2"/>
 `;
@@ -1093,22 +1196,25 @@ export default function App() {
       });
     } else {
       setSelectedNodes(new Set());
-      inspectNode(node);
+      setSelected(node);
     }
   };
 
   /**
-   * Selects a node and has the AI explain it, showing the text as it is written.
-   * Files are only selected: they are too large for the model.
+   * Has the AI explain a node in the side panel, showing the text as it is
+   * written. With `savedOnly` it just shows what the AI wrote earlier: the model
+   * does one thing at a time, so an analysis nobody asked for delays the chat.
    */
-  const inspectNode = async (node) => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-    }
+  const analyse = async (node, { savedOnly = false } = {}) => {
+    abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
-    setSelected(node);
+    setCanAnalyse(false);
+    setAnalysisFailed(false);
+    setLeftOut(0);
+    setDetails(savedOnly ? '' : "SCANNING...\n");
+    if (!node) return;
 
     if (node.type === "file") {
       setDetails("SYSTEM: FILE NODE SELECTED.\n\nPress Ctrl+1 to view source, or Ctrl+2 to ask the AI Assistant about this file.");
@@ -1120,7 +1226,6 @@ export default function App() {
       ? (node.id.split(':')[1] || node.label)
       : repoPath.replace(/\\/g, "/") + "/" + (node.id.split(':')[1] || node.label);
 
-    setDetails("SCANNING...\n");
     if (isSymbol(node)) {
       try {
         const res = await fetch(`${API}/get-details`, {
@@ -1131,7 +1236,7 @@ export default function App() {
             label: node.label,
             node_type: node.type,
             file_path: filePath,
-            code: node.code
+            saved_only: savedOnly
           }),
           signal: controller.signal
         });
@@ -1163,16 +1268,24 @@ export default function App() {
             try {
               const evt = JSON.parse(line.slice(6));
               if (evt.error) {
-                setDetails(evt.error.includes(OLLAMA_OFFLINE)
-                  ? "SYSTEM ERROR: OLLAMA_OFFLINE\n\nPlease ensure Ollama is running on your system."
-                  : "SCAN FAILED: " + evt.error
-                );
+                const status = evt.error.includes(OLLAMA_OFFLINE) ? await whyOllamaIsOffline()
+                  : MODEL_MISSING.test(evt.error) ? 'no-model' : null;
+                if (controller.signal.aborted) return;
+                if (status) {
+                  setDetails('');
+                  setOllamaNotice(prev => prev?.status === 'starting' ? prev : { status, pending: prev?.pending ?? null });
+                  setAnalysisFailed(true);
+                } else {
+                  setDetails("SCAN FAILED: " + evt.error);
+                }
                 return;
               }
+              if (evt.left_out) setLeftOut(evt.left_out);
               if (evt.content) {
                 accumulated += evt.content;
                 setDetails(accumulated);
               }
+              if (evt.missing) setCanAnalyse(true);
             } catch (_) {}
           }
         }
@@ -1182,6 +1295,11 @@ export default function App() {
       }
     }
   };
+
+  // Whatever changes the selection, the side panel follows
+  useEffect(() => {
+    analyse(selected, { savedOnly: true });
+  }, [selected]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /**
    * Opens the call graph of a function: what calls it ('reverse') or what it
@@ -1254,24 +1372,21 @@ export default function App() {
   );
   const { nodes: filteredNodes, links: filteredLinks, positions: layoutPositions } = graphView;
   const { sphereRadius } = layout;
-  // Larger groups are seen from further away, so their labels grow with them
-  const labelScale = Math.min(Math.max(graphView.reach / 20, 1), 1.4);
   const callGraphLayout = useMemo(() => layoutCallGraph(filteredGraph?.nodes || []), [filteredGraph]);
   // Graphs share their space with the side panels, so nothing hides behind them
   const inspectorWidth = !selected ? 0 : inspectorCollapsed ? 28 : rightWidth;
   const callGraphWidth = inspectorNode ? `(100% - ${CALL_PANEL_WIDTH})` : '100%';
 
-  const getNodeColor = (node) => {
-    if (selected?.id === node.id) return "#00ff88";
-    if (node.type === "root") return "#ff0000";
-    if (node.type === "file") {
-      return LANGUAGES[extensionOf(node.label)]?.color || "#ffffff";
-    }
-    return NODE_TYPES[node.type]?.color || "#888888";
-  };
+  // Stable, or the main graph and the sidebar would render each time App does
+  const onNodeClick = useStable(handleNodeClick);
+  const onChainSelect = useStable((id) => {
+    const node = nodes.find(n => n.id === id);
+    if (node) setSelected(node);
+  });
+  const toggleIgnored = useStable(() => triggerScan(repoPath, !includeIgnored));
+  const toggleSidebar = useCallback(() => setSidebarCollapsed(c => !c), []);
 
   // Stable, or the installers would run their checks on every render
-  const handleGitReady = useCallback(() => setGitReady(true), []);
   const handleOllamaReady = useCallback(() => setOllamaReady(true), []);
 
   // Reopen the last repository
@@ -1283,28 +1398,41 @@ export default function App() {
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  /** Opens a repository, given as a folder or a GitHub address, and remembers it. */
-  const triggerScan = useCallback(async (path) => {
+  /**
+   * Opens a repository, given as a folder or a GitHub address, and remembers it.
+   * `withIgnored` also scans files that Git ignores.
+   */
+  const triggerScan = useCallback(async (path, withIgnored = false) => {
     if (!path) return;
     const scanId = ++scanIdRef.current;
-    setLoading(true);
+    setLoading('Scanning...');
     setSelected(null);
     setSelectedNodes(new Set());
     setDetails('');
     setView('map');
     const cleanPath = path.replace(/\\/g, '/');
     let endpoint = `${API}/map-repo?path=${encodeURIComponent(cleanPath)}`;
-    if (isGithubRepositoryUrl(path)) {
+    const isGithub = isGithubRepositoryUrl(path);
+    if (isGithub) {
       endpoint = `${API}/map-github?repo_url=${encodeURIComponent(path.trim())}`;
     }
+    if (withIgnored) endpoint += '&include_ignored=true';
     try {
       await backendReady();
+      if (isGithub) {
+        const showProgress = (text) => { if (scanId === scanIdRef.current) setLoading(text); };
+        await prepareGit(percent => showProgress(`Getting Git, only needed once: ${percent}%`));
+        if (scanId !== scanIdRef.current) return;
+        showProgress('Cloning...');
+      }
       const res = await fetch(endpoint);
       const data = await res.json();
       if (scanId !== scanIdRef.current) return;
       if (data.error) throw new Error(data.error);
       setNodes(uniqueNodes(data.nodes || []));
       setLinks(data.links || []);
+      setSkipped(data.skipped || NOTHING_SKIPPED);
+      setIncludeIgnored(withIgnored);
       setRepoPath(path);
       localStorage.setItem(LAST_WORKSPACE_KEY, path);
       saveRecentWorkspace(path);
@@ -1312,7 +1440,7 @@ export default function App() {
       if (scanId !== scanIdRef.current) return;
       alert('Error: ' + e.message);
     }
-    setLoading(false);
+    setLoading(null);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Lets the user pick a folder, and opens it. */
@@ -1328,7 +1456,7 @@ export default function App() {
   /** Closes the repository. The backend forgets its graph and deletes any clone. */
   const handleCloseWorkspace = useCallback(async () => {
     const scanId = ++scanIdRef.current;
-    setLoading(true);
+    setLoading('Closing...');
     try {
       await fetch(`${API}/close-workspace`, { method: 'POST' });
     } catch { }
@@ -1340,12 +1468,8 @@ export default function App() {
     setDetails('');
     localStorage.removeItem(LAST_WORKSPACE_KEY);
     setView('map');
-    setLoading(false);
+    setLoading(null);
   }, []);
-
-  if (!gitReady) {
-    return <GitInstaller onReady={handleGitReady} />;
-  }
 
   if (!ollamaReady) {
     return <OllamaInstaller onReady={handleOllamaReady} />;
@@ -1356,6 +1480,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <TopMenuBar
+        updates={updates}
         hasWorkspace={hasWorkspace}
         workspaceName={workspaceName}
         onOpenFolder={handleOpenFolder}
@@ -1383,23 +1508,19 @@ export default function App() {
             <Sidebar
               nodes={nodes}
               selectedNodeId={selected?.id}
-              onNodeSelect={node => {
-                if (node === null) {
-                  setSelected(null);
-                  setDetails('');
-                } else {
-                  inspectNode(node);
-                }
-              }}
+              onNodeSelect={setSelected}
               hiddenLangs={hiddenLangs}
               onHiddenLangsChange={setHiddenLangs}
               hiddenTypes={hiddenTypes}
               onHiddenTypesChange={setHiddenTypes}
               showRelationships={showRelationships}
               onShowRelationshipsChange={setShowRelationships}
+              skipped={skipped}
+              includeIgnored={includeIgnored}
+              onToggleIgnored={toggleIgnored}
               workspaceName={workspaceName}
               collapsed={sidebarCollapsed}
-              onToggleCollapse={() => setSidebarCollapsed(c => !c)}
+              onToggleCollapse={toggleSidebar}
               width={sidebarCollapsed ? undefined : leftWidth}
             />
             {!sidebarCollapsed && (
@@ -1506,11 +1627,13 @@ export default function App() {
                     </div>
                   </div>
 
+                  <UpdateSettings updates={updates} styles={styles} />
+
                   <div style={styles.formGroup}>
                     <label style={styles.label}>GRAPH CACHE</label>
                     <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '0 0 var(--space-md) 0', lineHeight: 1.5 }}>
-                      Loom keeps the graph of every project you scan in ~/.loom/graph_cache, so it reopens instantly.
-                      Purging deletes all of them. Your code is not touched, and the next scan starts from scratch.
+                      Loom keeps the graph of every project you scan, and the AI's explanations, in ~/.loom/graph_cache,
+                      so they open instantly. Purging deletes all of them. Your code is not touched, and the next scan starts from scratch.
                     </p>
                     <button
                       id="btn-purge-cache"
@@ -1556,7 +1679,7 @@ export default function App() {
                     Created by Dhruv Inamdar<br /><br />
 
                     <span style={styles.aboutSection}>LICENSING</span><br />
-                    This distribution bundles Git for Windows, which is licensed under the GNU General Public License (GPL) v2.0. In accordance with the GPL v2.0, the source code for the bundled Git components is available at: https://github.com/git/git.
+                    Loom uses Git to clone repositories. It is not part of this distribution: on Windows computers without Git, Loom downloads MinGit from the Git for Windows project (https://gitforwindows.org) when a repository is cloned for the first time. Git is licensed under the GNU General Public License, version 2.0.
                     <br /><br />
                     Loom itself is licensed under the Apache License, Version 2.0. A copy of this license is included with this distribution.<br /><br />
 
@@ -1679,6 +1802,19 @@ export default function App() {
                           >
                             {details}
                           </ReactMarkdown>
+                          {leftOut > 0 && isSymbol(selected) && <div className="left-out-note">{leftOutNote(leftOut)}</div>}
+                          {analysisFailed && ollamaNotice && (
+                            <OllamaNotice
+                              status={ollamaNotice.status}
+                              onStart={startOllamaAndAnswer}
+                              onDismiss={() => setOllamaNotice(null)}
+                            />
+                          )}
+                          {(canAnalyse || (analysisFailed && !ollamaNotice)) && (
+                            <button style={styles.btnTertiary} onClick={() => analyse(selected)}>
+                              Explain this
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -1726,54 +1862,17 @@ export default function App() {
                 )
               )}
 
-              <Canvas shadows onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
-                <Suspense fallback={null}>
-                <CameraHandler selected={selected} layout={layoutPositions} reach={graphView.reach} sphereRadius={sphereRadius} focusSignal={cameraFocusSignal} dockOpen={dockOpen} />
-                <PerspectiveCamera makeDefault position={[0, sphereRadius * 2, sphereRadius * 2.8]} fov={35} far={10000} />
-                <ambientLight intensity={0.15} />
-                <pointLight position={[20, 100, 20]} intensity={2.5} color="#a3ff5c" />
-                {filteredNodes.map(n => {
-                  const isMultiSelected = selectedNodes.has(n.id);
-                  const nodeColor = getNodeColor(n);
-
-                  return layoutPositions[n.id] && (
-                    <Float key={`${n.id}-${isMultiSelected}`} position={layoutPositions[n.id]} speed={2}>
-                      {isMultiSelected && (
-                        <mesh>
-                          <ringGeometry args={[
-                            (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.3,
-                            (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.5,
-                            32
-                          ]} />
-                          <meshBasicMaterial color="#00ffff" transparent opacity={0.8} />
-                        </mesh>
-                      )}
-                      <mesh onClick={(e) => handleNodeClick(e, n)}>
-                        <sphereGeometry args={[n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8]} />
-                        <meshStandardMaterial
-                          color={nodeColor}
-                          emissive={nodeColor}
-                          emissiveIntensity={selected?.id === n.id ? 3 : 1.5}
-                        />
-                      </mesh>
-                      <Billboard position={[0, 4, 0]}>
-                        <Label fontSize={0.8 * labelScale} color="#e8e8ea">{n.label}</Label>
-                      </Billboard>
-                    </Float>
-                  );
-                })}
-                {filteredLinks.map((l, i) => (
-                  <Line
-                    key={i}
-                    points={[layoutPositions[l.source], layoutPositions[l.target]]}
-                    color={l.type === 'call' ? '#a3ff5c' : '#8a8a96'}
-                    lineWidth={l.type === 'call' ? 1.5 : 0.8}
-                    transparent
-                    opacity={0.65}
-                  />
-                ))}
-                <ContactShadows position={[0, -40, 0]} opacity={0.3} scale={200} blur={2.5} far={40} />
-                </Suspense>
+              {/* Nothing moves in a large graph, nor in the empty one while Loom scans */}
+              <Canvas frameloop={isLarge(graphView) || filteredNodes.length === 0 ? 'demand' : 'always'} onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
+                <MapScene
+                  view={graphView}
+                  sphereRadius={sphereRadius}
+                  selected={selected}
+                  selectedNodes={selectedNodes}
+                  onNodeClick={onNodeClick}
+                  focusSignal={cameraFocusSignal}
+                  dockOpen={dockOpen}
+                />
               </Canvas>
             </>
           )}
@@ -1833,7 +1932,7 @@ export default function App() {
                 </div>
               </div>
 
-              <Canvas shadows onPointerMissed={() => { }} style={{ ...styles.canvas, width: `calc(${callGraphWidth})` }}>
+              <Canvas onPointerMissed={() => { }} style={{ ...styles.canvas, width: `calc(${callGraphWidth})` }}>
                 <Suspense fallback={null}>
                 <CallGraphCamera width={callGraphLayout.width} depth={callGraphLayout.depth} />
                 <PerspectiveCamera makeDefault position={[0, 50, 100]} fov={35} />
@@ -2111,8 +2210,11 @@ export default function App() {
           setChatInput={setChatInput}
           chatLoading={chatLoading}
           sendChatMessage={sendChatMessage}
+          onSelectNode={onChainSelect}
+          onRegenerate={regenerateAnswer}
+          onToggleDetail={toggleAnswerDetail}
           ollamaNotice={ollamaNotice}
-          onStartOllama={startOllamaFromChat}
+          onStartOllama={startOllamaAndAnswer}
           onDismissOllamaNotice={() => setOllamaNotice(null)}
           chatContextNode={chatContextNode}
           setChatContextNode={setChatContextNode}

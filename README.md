@@ -168,7 +168,7 @@ Repository path or GitHub URL
   ```bash
   ollama pull qwen2.5-coder:7b
   ```
-- **Git** — required for GitHub repository import.
+- **Git** — only needed to import GitHub repositories. On Windows, Loom fetches its own copy if you have none.
 
 ---
 
@@ -188,16 +188,19 @@ Repository path or GitHub URL
 <summary><strong>🐧 Linux</strong></summary>
 <br />
 
+Download the latest `.AppImage` or `.deb` from [Releases](https://github.com/DuboidZero/loom/releases), and run these where you saved it.
+
 **AppImage (universal)**
 ```bash
-chmod +x Loom_4.0.0_amd64.AppImage
-./Loom_4.0.0_amd64.AppImage
+chmod +x Loom_*_amd64.AppImage
+./Loom_*_amd64.AppImage
 ```
+
+Keep it in a folder you can write to, so that it can update itself.
 
 **Debian / Ubuntu (.deb)**
 ```bash
-sudo dpkg -i loom_4.0.0_amd64.deb
-loom
+sudo apt install ./Loom_*_amd64.deb
 ```
 
 > Tested on Arch Linux. Should work on any modern x86-64 distribution.
@@ -237,6 +240,17 @@ npm run build:windows
 ```
 
 </details>
+
+---
+
+### Updates
+
+Loom looks for a new version when it starts, downloads it in the background, and installs it when you close Loom. You can turn this off under **Settings > Configuration > Updates**.
+
+- The `.msi` and `.deb` need your permission to install, so Loom shows a button in the menu bar instead.
+- To look for a version, Loom contacts GitHub, which sees your IP address, as with any download. Your code is never sent.
+- Every update is signed, and Loom refuses files that are not.
+- Versions up to 5.2.0 cannot update themselves. Download a newer one once.
 
 ---
 

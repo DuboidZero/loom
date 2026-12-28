@@ -1,10 +1,9 @@
 /**
- * Second screen of every start: checks that Ollama and the AI model are there.
+ * First screen: checks that Ollama and the AI model are there.
  *
  * On Windows it offers to install what is missing. On Linux and macOS, Ollama
- * has to be installed by hand, but the model can be downloaded from here. There,
- * and after a failed installation, the screen can be skipped: only the AI
- * features need Ollama.
+ * has to be installed by hand, but the model can be downloaded from here. It can
+ * always be skipped, since only the AI features need Ollama.
  */
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -26,21 +25,16 @@ const STATES = {
 // Must match MODEL in server/main.py, or the AI features ask for a model that
 // was never installed (server/tests/test_model.py checks this)
 export const MODEL_NAME = 'qwen2.5-coder:7b';
-const MODEL_SIZE = '~4.7GB';
+const MODEL_SIZE = '4.7 GB';
+const OLLAMA_SIZE = '2 GB'; // the installer for Windows
 
-// Lines that the Windows install scripts print, and what to show for them
-const PROGRESS_STAGES = {
-  DOWNLOADING: { percent: 25, text: 'Downloading Ollama...' },
-  INSTALLING:  { percent: 50, text: 'Installing Ollama...' },
-  SERVING:     { percent: 70, text: 'Starting Ollama...' },
-  PULLING_MODEL: { percent: 85, text: `Downloading AI model (${MODEL_SIZE})...` },
-  MODEL_READY: { percent: 100, text: 'AI Engine Ready!' }
-};
-
-const MODEL_ONLY_STAGES = {
-  SERVING:     { percent: 30, text: 'Starting Ollama...' },
-  PULLING_MODEL: { percent: 60, text: `Downloading AI model (${MODEL_SIZE})...` },
-  MODEL_READY: { percent: 100, text: 'AI Engine Ready!' }
+// Lines that the Windows install script prints, and what to show for them. Some
+// are followed by a percentage.
+const STAGES = {
+  DOWNLOADING: 'Downloading Ollama...',
+  INSTALLING: 'Installing Ollama...',
+  SERVING: 'Starting Ollama...',
+  PULLING_MODEL: `Downloading the AI model (${MODEL_SIZE})...`,
 };
 
 const STORAGE_KEY = 'loom_ollama_installed';
@@ -181,6 +175,24 @@ export default function OllamaInstaller({ onReady }) {
     };
   }, []);
 
+  /**
+   * Shows how far `ollama pull` is. It reports that on stderr, redrawing all of
+   * its lines with terminal control codes, and the one with a percentage says the
+   * most. Returns the reason if it failed.
+   */
+  const showPullProgress = (line) => {
+    // eslint-disable-next-line no-control-regex
+    const parts = line.split(/\x1b\[[0-9;?]*[a-zA-Z]|\r/).map(part => part.trim()).filter(Boolean);
+    const download = parts.filter(part => /\d+%/.test(part)).pop();
+    if (download) {
+      setProgress(parseInt(download.match(/(\d+)%/)[1], 10));
+      setStatusText(download.replace(/▕.*▏/, ' ').replace(/\s+/g, ' '));
+    } else if (parts.length > 0 && !parts.includes('pulling manifest')) {
+      setStatusText(parts[parts.length - 1].slice(0, 80));
+    }
+    return parts.find(part => part.startsWith('Error:'));
+  };
+
   /** Downloads the model on Linux and macOS, where Ollama is installed already. */
   const handlePullModelUnix = async () => {
     setState(STATES.INSTALLING);
@@ -207,21 +219,8 @@ export default function OllamaInstaller({ onReady }) {
         setState(STATES.ERROR);
       }, INSTALL_TIMEOUT_MS);
 
-      // Ollama reports its progress on stderr, redrawing all of its lines with
-      // terminal control codes. The one with a percentage says the most.
       let reason = '';
-      pullCmd.stderr.on('data', (line) => {
-        // eslint-disable-next-line no-control-regex
-        const parts = line.split(/\x1b\[[0-9;?]*[a-zA-Z]|\r/).map(part => part.trim()).filter(Boolean);
-        reason = parts.find(part => part.startsWith('Error:')) || reason;
-        const download = parts.filter(part => /\d+%/.test(part)).pop();
-        if (download) {
-          setProgress(parseInt(download.match(/(\d+)%/)[1], 10));
-          setStatusText(download.replace(/▕.*▏/, ' ').replace(/\s+/g, ' '));
-        } else if (parts.length > 0 && !parts.includes('pulling manifest')) {
-          setStatusText(parts.pop().slice(0, 80));
-        }
-      });
+      pullCmd.stderr.on('data', (line) => { reason = showPullProgress(line) || reason; });
 
       pullCmd.on('close', (data) => {
         if (timeoutRef.current) { clearTimeout(timeoutRef.current); timeoutRef.current = null; }
@@ -259,58 +258,57 @@ export default function OllamaInstaller({ onReady }) {
     setProgress(5);
     setStatusText('Preparing installation...');
 
-    const fullInstallScript = `
+    const script = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# Started from PowerShell 7, Loom inherits a path to modules that this older one cannot load
+$env:PSModulePath = "$PSHOME\\Modules"
+function Say($text) { Write-Output $text; [Console]::Out.Flush() }
+function Test-Server {
+  try { Invoke-WebRequest http://127.0.0.1:11434 -UseBasicParsing -TimeoutSec 2 | Out-Null; $true } catch { $false }
+}
 try {
   $ollamaPath = Join-Path $env:LOCALAPPDATA 'Programs\\Ollama\\ollama.exe'
   if (-not (Test-Path $ollamaPath)) {
     $found = Get-Command ollama -ErrorAction SilentlyContinue
-    if ($found) { $ollamaPath = $found.Source } else { $ollamaPath = $null }
+    if ($found) {
+      $ollamaPath = $found.Source
+    } else {
+      $setup = Join-Path $env:TEMP 'Loom-OllamaSetup.exe'
+      $response = [Net.WebRequest]::Create('https://ollama.com/download/OllamaSetup.exe').GetResponse()
+      $source = $response.GetResponseStream()
+      $target = [IO.File]::Create($setup)
+      $buffer = New-Object byte[] 1048576
+      $done = 0; $shown = -1
+      while (($size = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+        $target.Write($buffer, 0, $size); $done += $size
+        $percent = [int][Math]::Floor(100 * $done / $response.ContentLength)
+        if ($percent -ne $shown) { $shown = $percent; Say "DOWNLOADING $percent" }
+      }
+      $target.Close(); $response.Close()
+      if ((Get-AuthenticodeSignature $setup).Status -ne 'Valid') { throw 'The Ollama download was damaged. Please try again.' }
+
+      Say 'INSTALLING'
+      # Not Start-Process -Wait: that would also wait for Ollama itself, which the installer starts
+      $installer = Start-Process $setup -ArgumentList '/VERYSILENT', '/NORESTART', '/SUPPRESSMSGBOXES' -PassThru
+      $null = $installer.Handle
+      $installer.WaitForExit()
+      Remove-Item $setup -Force -ErrorAction SilentlyContinue
+      if (-not (Test-Path $ollamaPath)) { throw "Ollama could not be installed (code $($installer.ExitCode))." }
+    }
   }
-  if (-not $ollamaPath) {
-    Write-Output "DOWNLOADING"; [Console]::Out.Flush()
-    $p = "$env:TEMP\\OllamaSetup.exe"
-    Invoke-WebRequest https://ollama.com/download/OllamaSetup.exe -OutFile $p
-    Write-Output "INSTALLING"; [Console]::Out.Flush()
-    Start-Process $p -ArgumentList '/S' -Wait
-    $ollamaPath = Join-Path $env:LOCALAPPDATA 'Programs\\Ollama\\ollama.exe'
-  }
-  Write-Output "SERVING"; [Console]::Out.Flush()
-  Start-Process $ollamaPath -ArgumentList 'serve' -WindowStyle Hidden
-  Start-Sleep -Seconds 5
-  Write-Output "PULLING_MODEL"; [Console]::Out.Flush()
+  Say 'SERVING'
+  if (-not (Test-Server)) { Start-Process $ollamaPath -ArgumentList 'serve' -WindowStyle Hidden }
+  for ($i = 0; $i -lt 60 -and -not (Test-Server); $i++) { Start-Sleep -Seconds 1 }
+  Say 'PULLING_MODEL'
   & $ollamaPath pull ${MODEL_NAME}
-  Write-Output "MODEL_READY"; [Console]::Out.Flush()
+  if ($LASTEXITCODE -ne 0) { throw 'The AI model could not be downloaded.' }
 } catch {
-  Write-Output "ERROR: $_"; [Console]::Out.Flush()
+  Say "ERROR: $_"
   exit 1
 }
 `;
-
-    const modelOnlyScript = `
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-try {
-  $ollamaPath = Join-Path $env:LOCALAPPDATA 'Programs\\Ollama\\ollama.exe'
-  if (-not (Test-Path $ollamaPath)) {
-    $found = Get-Command ollama -ErrorAction SilentlyContinue
-    if ($found) { $ollamaPath = $found.Source } else { Write-Output 'ERROR: Ollama not found'; exit 1 }
-  }
-  Write-Output "SERVING"; [Console]::Out.Flush()
-  Start-Process $ollamaPath -ArgumentList 'serve' -WindowStyle Hidden
-  Start-Sleep -Seconds 5
-  Write-Output "PULLING_MODEL"; [Console]::Out.Flush()
-  & $ollamaPath pull ${MODEL_NAME}
-  Write-Output "MODEL_READY"; [Console]::Out.Flush()
-} catch {
-  Write-Output "ERROR: $_"; [Console]::Out.Flush()
-  exit 1
-}
-`;
-
-    const script = modelOnly ? modelOnlyScript : fullInstallScript;
-    const stages = modelOnly ? MODEL_ONLY_STAGES : PROGRESS_STAGES;
 
     try {
       const cmd = Command.create('powershell', [
@@ -325,16 +323,17 @@ try {
         setState(STATES.ERROR);
       }, INSTALL_TIMEOUT_MS);
 
+      let reason = '';
       cmd.stdout.on('data', (line) => {
-        const trimmed = line.trim();
-        if (stages[trimmed]) {
-          setProgress(stages[trimmed].percent);
-          setStatusText(stages[trimmed].text);
-        } else if (trimmed.startsWith('ERROR:')) {
-          setErrorMessage(trimmed.replace('ERROR:', '').trim());
-          setState(STATES.ERROR);
+        const [stage, percent] = line.trim().split(' ');
+        if (STAGES[stage]) {
+          setStatusText(STAGES[stage]);
+          setProgress(Number(percent) || 0);
+        } else if (stage === 'ERROR:') {
+          reason = line.trim().slice('ERROR: '.length);
         }
       });
+      cmd.stderr.on('data', (line) => { reason = showPullProgress(line) || reason; });
 
       cmd.on('close', (data) => {
         if (timeoutRef.current) { clearTimeout(timeoutRef.current); timeoutRef.current = null; }
@@ -342,8 +341,8 @@ try {
           localStorage.setItem(STORAGE_KEY, 'true');
           setState(STATES.READY);
           setTimeout(() => onReady(), 500);
-        } else if (state !== STATES.ERROR) {
-          setErrorMessage(`Installation failed (code ${data.code}).`);
+        } else {
+          setErrorMessage(reason || `Installation failed (code ${data.code}).`);
           setState(STATES.ERROR);
         }
       });
@@ -388,15 +387,6 @@ try {
     checkStatus();
   };
 
-  const handleCancel = async () => {
-    try {
-      const { exit } = await import('@tauri-apps/plugin-process');
-      await exit(0);
-    } catch (e) {
-      window.close();
-    }
-  };
-
   return (
     <div className="installer-overlay">
       <div className="installer-container">
@@ -421,14 +411,15 @@ try {
         {/* Windows: full install consent */}
         {state === STATES.CONSENT && IS_WINDOWS && (
           <div className="installer-content">
-            <h1 className="installer-title">Local AI Required</h1>
+            <h1 className="installer-title">Set Up Local AI</h1>
             <p className="installer-description">
-              Loom uses a local AI engine (Ollama) for code analysis.<br /><br />
-              This will download ~500MB and run fully offline after setup.
+              Loom's AI runs on your computer, with Ollama. Setting it up downloads Ollama ({OLLAMA_SIZE})
+              and a language model ({MODEL_SIZE}). After that it works offline.<br /><br />
+              You can also skip this. The graph works without AI.
             </p>
             <div className="installer-buttons">
               <button className="installer-btn-primary" onClick={handleInstall}>Install AI Engine</button>
-              <button className="installer-btn-secondary" onClick={handleCancel}>Cancel</button>
+              <button className="installer-btn-secondary" onClick={handleSkip}>Skip (no AI)</button>
             </div>
           </div>
         )}
@@ -436,14 +427,14 @@ try {
         {/* Windows: model-only consent */}
         {state === STATES.CONSENT_MODEL && IS_WINDOWS && (
           <div className="installer-content">
-            <h1 className="installer-title">AI Model Required</h1>
+            <h1 className="installer-title">AI Model Missing</h1>
             <p className="installer-description">
-              Ollama is installed, but the AI model is missing.<br /><br />
-              This will download {MODEL_SIZE} for the language model.
+              Ollama is installed, but Loom's language model is missing. It is a download of {MODEL_SIZE}.<br /><br />
+              You can also skip this. The graph works without AI.
             </p>
             <div className="installer-buttons">
               <button className="installer-btn-primary" onClick={handleInstall}>Download AI Model</button>
-              <button className="installer-btn-secondary" onClick={handleCancel}>Cancel</button>
+              <button className="installer-btn-secondary" onClick={handleSkip}>Skip (no AI)</button>
             </div>
           </div>
         )}

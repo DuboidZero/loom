@@ -6,15 +6,25 @@ links calls, finds cycles, and answers questions about the code with a local
 Ollama model. The last scanned repository is kept in module globals, so there
 is one open repository at a time.
 """
-import os, re, ast, json, shutil, requests, nbformat, stat, time, sys, hashlib, logging, threading
+if __name__ == "__main__":
+    # On Windows, the workers of a packaged Loom start as copies of this
+    # program. They stop here, before loading the web server below.
+    import multiprocessing
+    multiprocessing.freeze_support()
+
+import os, re, json, shutil, requests, stat, time, sys, hashlib, logging, threading
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-import git 
-from parsing import FileGraph, parse_python, parse_treesitter, resolve_calls, supports
+from gitsetup import GitDownloadError, ensure_git, fetch_git, needs_download, use_git
+from gitignore import kept_files
+from parsing import process_file_wrapper, resolve_calls
+from prompts import MAX_ANSWER, MAX_BRIEF, Graph, chat_prompt, explain_prompt, path_of
 from git import Repo
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.background import BackgroundTask
 from pydantic import BaseModel
 import tempfile
 import uvicorn
@@ -22,7 +32,9 @@ from multiprocessing import Pool, cpu_count
 
 # Scanned graphs are kept on disk, so an unchanged repository reopens instantly
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".loom", "graph_cache")
-CACHE_VERSION = 3  # raise this whenever nodes or links change shape
+CACHE_VERSION = 5  # raise this whenever nodes or links change shape
+
+_cache_lock = threading.Lock()  # one cache file is written at a time
 
 def _get_cache_path(repo_path: str) -> str:
     """The cache file of a repository, named after a hash of its path."""
@@ -37,7 +49,7 @@ def _compute_fingerprint(file_paths: list) -> str:
     """
     if not file_paths:
         return "empty"
-    mtimes = [os.path.getmtime(fp) for fp, _ in file_paths]
+    mtimes = [os.path.getmtime(fp) for fp, *_ in file_paths]
     return f"{len(file_paths)}:{max(mtimes):.6f}"
 
 def _try_load_cache(repo_path: str, fingerprint: str) -> dict | None:
@@ -76,14 +88,18 @@ def _save_cache(repo_path: str, fingerprint: str,
             # JSON only has string keys; loading turns them back into numbers
             "scc_members": {str(k): v for k, v in smm.items()},
         }
-        with open(cache_path, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        # dumps() is about three times as fast as dump(). The file appears under
+        # its final name once complete, as Loom may be closed at any time.
+        with _cache_lock:
+            with open(cache_path + ".tmp", "w", encoding="utf-8") as f:
+                f.write(json.dumps(data))
+            os.replace(cache_path + ".tmp", cache_path)
         print(f"Loom: Cache saved → {cache_path}")
     except Exception as e:
         print(f"Loom: Cache save failed: {e}")
 
 app = FastAPI()
-# Also in client/src/api.js and client/src-tauri/src/lib.rs. Not 8000: many dev
+# Also in client/src/api.js and client/src-tauri/src/backend.rs. Not 8000: many dev
 # servers use that, and so do leftover backends of Loom 5.1.1 and older.
 PORT = 17845
 # Only the Loom window may call this server. Browsers attach an Origin header
@@ -113,6 +129,13 @@ if not OLLAMA_BASE.startswith("http"):
 
 OLLAMA_URL = f"{OLLAMA_BASE}/api/chat"
 MODEL = "qwen2.5-coder:7b"  # also in client/src/OllamaInstaller.js, which installs it
+# How many tokens a prompt and its answer may take together. The same in every
+# request: Ollama loads the model again when this changes. A prompt that does not
+# fit silently loses all but the end, down to half of this size.
+NUM_CTX = 16384
+# Ollama unloads an idle model after 5 minutes by default, and loading it again
+# takes about 20 seconds
+KEEP_ALIVE = "30m"
 
 # Dependencies, build output and tool folders: never the user's own code
 IGNORE_DIRS = {
@@ -143,9 +166,9 @@ def _is_venv_dir(dir_path: str) -> bool:
 
 def _load_gitignore_dirs(repo_path: str) -> set:
     """
-    Folder names to skip, from the .gitignore in `repo_path`. Only plain names
-    such as `/dist` or `loom-venv/` count. Lines with globs, nested paths or
-    negations are left out, since they need real gitignore matching.
+    Folder names to skip, from the .gitignore in `repo_path`. Only used when Git
+    itself cannot be asked, so only plain names such as `/dist` or `loom-venv/`
+    count.
     """
     gitignore_path = os.path.join(repo_path, ".gitignore")
     extra = set()
@@ -186,32 +209,44 @@ VALID_EXTS = frozenset({
 })
 
 
-def _collect_files(repo_path: str) -> list:
+def _collect_files(repo_path: str, include_ignored: bool = False) -> tuple:
     """
-    Every source file to analyse, as (file path, repository path) pairs.
+    Every source file to analyse, as arguments for process_file_wrapper(), and
+    the files and folders left out because Git ignores them.
 
-    Skips hidden folders, IGNORE_DIRS, folders named in the .gitignore, and
-    Python virtual environments.
+    Always skips hidden folders, IGNORE_DIRS and Python virtual environments.
     """
-    gitignore_dirs = _load_gitignore_dirs(repo_path)
-    combined_ignore = IGNORE_DIRS | gitignore_dirs
+    kept = None if include_ignored else kept_files(repo_path)
+    ignored_names = set() if include_ignored or kept is not None else _load_gitignore_dirs(repo_path)
+    kept_dirs = set()
+    for path in kept or ():
+        folder = os.path.dirname(path)
+        while folder not in kept_dirs and len(folder) >= len(repo_path):
+            kept_dirs.add(folder)
+            folder = os.path.dirname(folder)
 
     file_paths = []
-    for root, dirs, files in os.walk(repo_path):
-        # Changed in place, which stops os.walk from entering the others
-        dirs[:] = [
-            d for d in dirs
-            if d not in combined_ignore
-            and not d.startswith(".")
-            and not d.endswith(".egg-info")
-            and not _is_venv_dir(os.path.join(root, d))
-        ]
-        for file in files:
-            if file in IGNORE_FILES:
+    skipped = []
+    for root, dirs, files in os.walk(os.path.normpath(repo_path)):
+        entered = []
+        for d in dirs:
+            path = os.path.join(root, d)
+            if d in IGNORE_DIRS or d.startswith(".") or d.endswith(".egg-info") or _is_venv_dir(path):
                 continue
-            if os.path.splitext(file)[1].lower() in VALID_EXTS:
-                file_paths.append((os.path.join(root, file), repo_path))
-    return file_paths
+            if d in ignored_names or (kept is not None and path not in kept_dirs and os.listdir(path)):
+                skipped.append(os.path.relpath(path, repo_path).replace("\\", "/") + "/")
+                continue
+            entered.append(d)
+        dirs[:] = entered  # changed in place, which stops os.walk from entering the others
+        for file in files:
+            path = os.path.join(root, file)
+            if file in IGNORE_FILES or os.path.splitext(file)[1].lower() not in VALID_EXTS:
+                continue
+            if kept is not None and path not in kept:
+                skipped.append(os.path.relpath(path, repo_path).replace("\\", "/"))
+                continue
+            file_paths.append((path, repo_path, include_ignored))
+    return file_paths, skipped
 
 
 def _allowed_roots() -> list:
@@ -258,27 +293,8 @@ async def update_config(conf: ConfigUpdate) -> dict:
     OLLAMA_URL = f"{OLLAMA_BASE}/api/chat"
     
     if conf.customGitPath:
-        os.environ["GIT_PYTHON_GIT_EXECUTABLE"] = conf.customGitPath
-        git.refresh()
+        use_git(conf.customGitPath)
     return {"status": "Config updated in backend."}
-
-
-def setup_git_env() -> None:
-    """
-    Points GitPython at the Git that ships with Loom on Windows. Everywhere
-    else, or if that copy is missing, the system's own Git is used.
-    """
-    if sys.platform == "win32":
-        base_path = os.path.dirname(sys.executable)
-        portable_git = os.path.join(base_path, "resources", "git-portable", "bin", "git.exe")
-        if os.path.exists(portable_git):
-            os.environ["GIT_PYTHON_GIT_EXECUTABLE"] = portable_git
-            print(f"Loom: Using bundled Git at {portable_git}")
-        else:
-            print("Loom: Bundled Git not found, falling back to system PATH.")
-    git.refresh()
-
-setup_git_env()
 
 # Where GitHub repositories are cloned. Emptied at startup, in case the last
 # session ended before it could clean up.
@@ -309,12 +325,49 @@ def _is_ollama_alive() -> bool:
         return False
 
 
-def _lean(nodes: list) -> list:
+def _use_model(load: bool, timeout: float = 120, connect_timeout: float = 2) -> None:
     """
-    Nodes without their source, for the renderer. Full source stays in server
-    memory and the on-disk cache for AI analysis and call-flow queries.
+    Loads the model, so the first question does not wait for it, or unloads it
+    to free the graphics memory. Does nothing if Ollama is not running.
     """
-    return [{k: v for k, v in n.items() if k not in ("code", "refs")} for n in nodes]
+    try:
+        requests.post(f"{OLLAMA_BASE}/api/generate", timeout=(connect_timeout, timeout), json={
+            "model": MODEL,
+            "keep_alive": KEEP_ALIVE if load else 0,
+            "options": {"num_ctx": NUM_CTX},
+        })
+    except requests.RequestException:
+        pass
+
+
+# Loading and unloading in the background, one at a time and in order
+_model_queue = ThreadPoolExecutor(max_workers=1)
+
+
+# Fields of a node that the window never reads
+_BACKEND_FIELDS = frozenset({"code", "refs", "path", "qualname", "line", "end_line"})
+# Large repositories have hundreds of thousands of calls, more than the window
+# can hold. Call graphs and the AI use the full set kept here.
+MAX_FRONTEND_LINKS = 50_000
+MAX_SKIPPED_SHOWN = 30
+
+
+def _graph_response(nodes: list, links: list, skipped: list) -> JSONResponse:
+    """
+    A graph for the window: nodes without their source and other fields it does
+    not use, only the call links, since nodes already name their parent, and
+    what was left out of the scan.
+
+    Returned as a finished response, since FastAPI would otherwise check every
+    value of what is plain data already.
+    """
+    calls = [l for l in links if l.get("type") == "call"]
+    if len(calls) > MAX_FRONTEND_LINKS:
+        print(f"Loom: Capping call links {len(calls)} -> {MAX_FRONTEND_LINKS} for frontend")
+        calls = calls[:MAX_FRONTEND_LINKS]
+    lean = [{k: v for k, v in n.items() if k not in _BACKEND_FIELDS} for n in nodes]
+    return JSONResponse({"nodes": lean, "links": calls,
+                         "skipped": {"count": len(skipped), "paths": skipped[:MAX_SKIPPED_SHOWN]}})
 
 
 def _link_calls(nodes: list) -> list:
@@ -334,69 +387,30 @@ def _rebuild_nodes_by_id() -> None:
 def _build_adjacency_lists(links: list) -> tuple:
     """
     Turns call links into two lookups without duplicates: what each node calls,
-    and what calls it. Holds lists, not sets, so both can be cached as JSON.
+    and what calls it. Both keep the order of the links, so the same repository
+    gives the same prompts, and saved explanations are found again.
     """
-    fwd: dict = defaultdict(set)
-    rev: dict = defaultdict(set)
+    fwd: dict = defaultdict(dict)  # as ordered sets
+    rev: dict = defaultdict(dict)
     for lnk in links:
         if lnk.get('type') == 'call':
             src, tgt = lnk['source'], lnk['target']
-            fwd[src].add(tgt)
-            rev[tgt].add(src)
+            fwd[src][tgt] = None
+            rev[tgt][src] = None
     return (
         {k: list(v) for k, v in fwd.items()},
         {k: list(v) for k, v in rev.items()},
     )
-
-# Pattern name in COMPILED_PATTERNS -> node type in the graph
-_TYPE_LABEL_MAP: dict[str, str] = {
-    "function":  "function",
-    "arrow":     "function",
-    "method":    "function",
-    "class":     "class",
-    "interface": "interface",
-    "struct":    "struct",
-    "module":    "module",
-}
-
-# Languages whose blocks are terminated with `end` instead of `}`.
-_END_BLOCK_LANGS: frozenset = frozenset({"elixir"})
-
-# For the languages that parsing.languages does not cover
-COMPILED_PATTERNS: dict = {
-    "elixir": {
-        "function":  re.compile(r'defp?\s+([a-zA-Z_][a-zA-Z0-9_?!]*)\s*\('),
-        "module":    re.compile(r'defmodule\s+([A-Z][a-zA-Z0-9_.]*)\s+do'),
-        "interface": re.compile(r'defprotocol\s+([A-Z][a-zA-Z0-9_.]*)\s+do'),
-    },
-    "zig": {
-        "function": re.compile(r'(?:pub\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\('),
-        "struct":   re.compile(r'const\s+([A-Z][a-zA-Z0-9_]*)\s*=\s*(?:struct|union|enum)\s*\{'),
-    },
-    "scala": {
-        "function":  re.compile(r'def\s+([a-zA-Z_][a-zA-Z0-9_$`]*)\s*(?:\[[^\]]*\])?\s*(?:\(|:)'),
-        "class":     re.compile(
-            r'(?:case\s+|abstract\s+|sealed\s+|final\s+)?class\s+([a-zA-Z_][a-zA-Z0-9_$]*)'
-        ),
-        "module":    re.compile(r'object\s+([a-zA-Z_][a-zA-Z0-9_$]*)'),
-        "interface": re.compile(r'trait\s+([a-zA-Z_][a-zA-Z0-9_$]*)'),
-    },
-    "r": {
-        "function": re.compile(r'([a-zA-Z_.][a-zA-Z0-9_.]*)\s*(?:<-|=)\s*function\s*\('),
-    },
-    "perl": {
-        "function": re.compile(r'sub\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\{|\()'),
-        "class":    re.compile(r'package\s+([a-zA-Z_][a-zA-Z0-9_:]*)\s*;'),
-    },
-}
 
 class DetailRequest(BaseModel):
     """What the side panel sends to have a node explained."""
     node_id: str
     label: str
     node_type: str
-    file_path: str 
-    code: str = ""
+    file_path: str
+    detailed: bool = False  # the full explanation instead of a short one
+    regenerate: bool = False  # ask again, although there is a saved one
+    saved_only: bool = False  # `missing` if there is no saved one, without asking the model
 
 class ReverseCallFlowRequest(BaseModel):
     function_id: str
@@ -422,190 +436,35 @@ def force_rmtree(path: str) -> None:
         except TypeError:
             shutil.rmtree(path, onerror=_handle_error)  # Python 3.11 and older
 
-def extract_code_block(source, start_index):
-    """
-    The source of a brace-delimited function or class starting at `start_index`.
-
-    The parameter list is skipped before looking for the body, because it can
-    contain braces of its own: `function foo({ a, b }) { ... }`. Without a body,
-    only the signature is returned.
-    """
-    n = len(source)
-
-    first_open_paren = -1
-    first_open_brace = -1
-    for j in range(start_index, min(start_index + 300, n)):
-        c = source[j]
-        if c == '(' and first_open_paren == -1:
-            first_open_paren = j
-        if c == '{':
-            first_open_brace = j
-            break
-
-    # Skip the parameter list
-    scan_from = start_index
-    if first_open_paren != -1 and (first_open_brace == -1 or first_open_paren < first_open_brace):
-        paren_depth = 0
-        close_paren_pos = first_open_paren
-        for j in range(first_open_paren, n):
-            c = source[j]
-            if c == '(':
-                paren_depth += 1
-            elif c == ')':
-                paren_depth -= 1
-                if paren_depth == 0:
-                    close_paren_pos = j
-                    break
-        scan_from = close_paren_pos + 1
-
-    # Find where the body opens
-    body_start = -1
-    for j in range(scan_from, min(scan_from + 80, n)):
-        c = source[j]
-        if c == '{':
-            body_start = j
-            break
-        if c == ';':  # a declaration without a body
-            break
-
-    if body_start == -1:
-        return source[start_index:scan_from]
-
-    # Read up to the brace that closes it
-    brace_count = 0
-    for k in range(body_start, n):
-        c = source[k]
-        if c == '{':
-            brace_count += 1
-        elif c == '}':
-            brace_count -= 1
-            if brace_count == 0:
-                return source[start_index:k + 1]
-
-    # Never closed: broken or unfinished code
-    return source[start_index:body_start]
-
-def extract_end_block(source: str, start_index: int) -> str:
-    """
-    The source of a block that is closed by `end`, starting at `start_index`.
-    Counts lines that open or close a block, and gives up after 200 lines.
-    """
-    _OPEN_KW = frozenset({
-        'def', 'defp', 'class', 'module', 'do', 'if', 'unless',
-        'while', 'until', 'for', 'begin', 'case', 'function',
-        'defmodule', 'defprotocol',
-    })
-    MAX_LINES = 200
-    lines_collected = []
-    depth = 1
-    i = source.find('\n', start_index)
-    if i == -1:
-        return source[start_index:]
-    lines_collected.append(source[start_index:i])
-    i += 1
-    n = len(source)
-    while i < n and depth > 0 and len(lines_collected) < MAX_LINES:
-        line_end = source.find('\n', i)
-        if line_end == -1:
-            line_end = n
-        line = source[i:line_end]
-        lines_collected.append(line)
-        tok = line.strip().split()
-        if tok:
-            first = tok[0]
-            if first in _OPEN_KW:
-                depth += 1
-            elif first == 'end':
-                depth -= 1
-        i = line_end + 1
-    return '\n'.join(lines_collected)
+# Below this many bytes of source, parsing takes no longer than starting workers
+MIN_BYTES_FOR_WORKERS = 500_000
 
 
-_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
-_KEYWORD_SKIP = frozenset({
-    'if', 'for', 'while', 'return', 'switch', 'template',
-    'public', 'private', 'protected', 'static', 'void',
-    'new', 'delete', 'throw', 'catch', 'try', 'import',
-    'export', 'from', 'const', 'let', 'var',
-})
+def _parse_files(file_paths: list) -> list:
+    """Parses every file, spread over the processor's threads for all but small repositories."""
+    sizes = [os.path.getsize(path) for path, *_ in file_paths]
+    if sum(sizes) < MIN_BYTES_FOR_WORKERS:
+        return [process_file_wrapper(args) for args in file_paths]
 
-def parse_regex_structure(source: str, lang_key: str, graph: FileGraph) -> None:
-    """
-    Parses languages without a tree-sitter definition, with regular expressions.
-    Finds names but not nesting, so repeats are taken
-    to be overlapping patterns matching the same symbol twice.
-    """
-    extractor = extract_end_block if lang_key in _END_BLOCK_LANGS else extract_code_block
-    seen: set = set()
-    for type_label, compiled_pattern in COMPILED_PATTERNS.get(lang_key, {}).items():
-        node_type = _TYPE_LABEL_MAP.get(type_label, 'function')
-        for match in compiled_pattern.finditer(source):
-            # Some patterns have one group per way to write the declaration
-            name = next((g for g in match.groups() if g is not None), None)
-            if not name or name in _KEYWORD_SKIP or (node_type, name) in seen:
-                continue
-            seen.add((node_type, name))
-            code = extractor(source, match.start())
-            line = source.count('\n', 0, match.start()) + 1
-            symbol = graph.add(node_type, name, graph.root, code, line, line + code.count('\n'))
-            symbol.node["refs"].extend(set(_IDENTIFIER.findall(code)) - {name})
+    # Largest first and one at a time, so huge files are not left waiting behind
+    # each other. The results go back into the original order.
+    by_size = sorted(range(len(file_paths)), key=sizes.__getitem__, reverse=True)
+    results = [None] * len(file_paths)
+    with Pool(processes=min(cpu_count(), len(file_paths))) as pool:
+        parsed = pool.imap(process_file_wrapper, [file_paths[i] for i in by_size])
+        for i, result in zip(by_size, parsed):
+            results[i] = result
+    return results
 
-# Languages without a tree-sitter definition
-_REGEX_LANGS = {
-    '.ex': 'elixir', '.exs': 'elixir', '.zig': 'zig', '.scala': 'scala',
-    '.r': 'r', '.pl': 'perl', '.pm': 'perl',
-}
-
-def parse_file_structure(file_path: str, base_path: str) -> tuple:
-    """
-    Parses a single file into (nodes, links), starting with the file's own node.
-    Python uses `ast`, most languages use tree-sitter, the rest use regex.
-    """
-    rel_path = os.path.relpath(file_path, base_path).replace('\\', '/')
-    file_id = f'file:{rel_path}'
-    file_node = {'id': file_id, 'label': os.path.basename(rel_path), 'type': 'file', 'path': rel_path}
-
-    try:
-        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-            if file_path.endswith('.ipynb'):
-                source = '\n'.join(
-                    c['source'] for c in nbformat.read(f, as_version=4).cells
-                    if c.cell_type == 'code'
-                )
-            else:
-                source = f.read()
-        file_node['code'] = source
-    except Exception:
-        return [file_node], []
-
-    ext = os.path.splitext(file_path)[1].lower()
-    graph = FileGraph(rel_path, file_id)
-    try:
-        if ext in ('.py', '.ipynb'):
-            parse_python(source, graph)
-        elif supports(ext):
-            parse_treesitter(source, ext, graph)
-        elif ext in _REGEX_LANGS:
-            parse_regex_structure(source, _REGEX_LANGS[ext], graph)
-    except SyntaxError:
-        pass  # Python 2 or a broken file: show it without symbols
-    except Exception:
-        logger.exception("Loom: could not parse %s", rel_path)
-    nodes, links = graph.finish()
-    return [file_node, *nodes], links
-
-def process_file_wrapper(args):
-    """parse_file_structure() for Pool, which passes a single argument."""
-    file_path, base_path = args
-    return parse_file_structure(file_path, base_path)
 
 @app.get("/map-repo")
-async def map_repo(path: str):
+async def map_repo(path: str, include_ignored: bool = False):
     """
     Scans a local repository and returns its nodes and links.
 
     Files are parsed in parallel, then calls are linked and cycles found. The
     result is cached, and an unchanged repository is served from that cache.
+    `include_ignored` adds files that Git ignores, and symbols of minified code.
     """
     global call_graph, reverse_call_graph, all_nodes, current_repo_path, all_links, scc_map, scc_members
     safe_path = _resolve_repo_path(path)
@@ -620,32 +479,28 @@ async def map_repo(path: str):
     clean_path = safe_path.replace("\\", "/")
     current_repo_path = clean_path
     local_all_nodes.append({"id": "repo-root", "label": "ROOT", "type": "root"})
-    file_paths = _collect_files(clean_path)
+    file_paths, skipped = _collect_files(clean_path, include_ignored)
+    cache_name = clean_path + ("|all" if include_ignored else "")
     
     fingerprint = _compute_fingerprint(file_paths)
-    cached = _try_load_cache(clean_path, fingerprint)
+    cached = _try_load_cache(cache_name, fingerprint)
     if cached:
         print(f"Loom: Cache HIT for {clean_path} ({len(file_paths)} files)")
-        call_graph = {}
-        reverse_call_graph = {}
-        scc_map.clear()
-        scc_members.clear()
         all_nodes = cached["nodes"]
         all_links = cached["links"]
-        call_graph.update(cached["call_graph"])
-        reverse_call_graph.update(cached["reverse_call_graph"])
-        scc_map.update(cached["scc_map"])
-        for k, v in cached["scc_members"].items():
-            scc_members[int(k)] = v
+        # Replaced, not changed: the old ones may still be on their way to disk
+        call_graph = cached["call_graph"]
+        reverse_call_graph = cached["reverse_call_graph"]
+        scc_map = cached["scc_map"]
+        scc_members = {int(k): v for k, v in cached["scc_members"].items()}
         _rebuild_nodes_by_id()
-        return {"nodes": _lean(all_nodes), "links": all_links}
+        _model_queue.submit(_use_model, True)
+        return _graph_response(all_nodes, all_links, skipped)
 
     print(f"Loom: Cache MISS — full scan of {len(file_paths)} files")
 
     if file_paths:
-        num_workers = min(cpu_count(), len(file_paths))
-        with Pool(processes=num_workers) as pool:
-            results = pool.map(process_file_wrapper, file_paths)
+        results = _parse_files(file_paths)
 
         for n, l in results:
             local_all_nodes.extend(n)
@@ -661,20 +516,13 @@ async def map_repo(path: str):
     scc_map, scc_members = detect_sccs(call_graph)
     _rebuild_nodes_by_id()
 
-    _save_cache(clean_path, fingerprint,
-                local_all_nodes, all_links,
-                call_graph, reverse_call_graph,
-                scc_map, scc_members)
-
-    # Large repositories have hundreds of thousands of calls, more than the
-    # window can hold. Call graphs and the AI use the full set kept here.
-    MAX_FRONTEND_LINKS = 50_000
-    struct_links = [l for l in all_links if l.get("type") != "call"]
-    call_links   = [l for l in all_links if l.get("type") == "call"]
-    if len(call_links) > MAX_FRONTEND_LINKS:
-        print(f"Loom: Capping call links {len(call_links)} -> {MAX_FRONTEND_LINKS} for frontend")
-        call_links = call_links[:MAX_FRONTEND_LINKS]
-    return {"nodes": _lean(local_all_nodes), "links": struct_links + call_links}
+    _model_queue.submit(_use_model, True)
+    response = _graph_response(local_all_nodes, all_links, skipped)
+    # The window does not have to wait for the cache
+    response.background = BackgroundTask(
+        _save_cache, cache_name, fingerprint, local_all_nodes, all_links,
+        call_graph, reverse_call_graph, scc_map, scc_members)
+    return response
 
 
 def detect_sccs(cg: dict) -> tuple:
@@ -973,12 +821,38 @@ def build_forward_call_flow(function_id: str, max_depth: int, max_nodes: int):
     }
 
 
+@app.post("/prepare-git")
+def prepare_git():
+    """
+    Makes sure that there is a Git to clone with, which on Windows may mean
+    fetching one. Streams `progress` in percent, then `done` or `error`.
+    """
+    def generate():
+        try:
+            if needs_download():
+                for percent in fetch_git():
+                    yield _event(progress=percent)
+        except GitDownloadError as e:
+            logger.exception("Loom: could not fetch Git")
+            if not ensure_git():  # an older one will do
+                yield _event(error=str(e))
+                return
+        if ensure_git():
+            yield _event(done=True)
+        else:
+            yield _event(error="Cloning needs Git. Install it with your package manager, and try again.")
+
+    return StreamingResponse(generate(), **_STREAM)
+
+
 @app.get("/map-github")
-async def map_github(repo_url: str):
+async def map_github(repo_url: str, include_ignored: bool = False):
     """
     Clones a GitHub repository, latest commit only, and scans it like any
     local folder. The clone lasts until the workspace is closed.
     """
+    if not ensure_git():
+        return {"error": "Cloning needs Git, and Loom could not find it."}
     if "https://" in repo_url:
         repo_url = "https://" + repo_url.split("https://")[-1].strip()
     
@@ -986,7 +860,7 @@ async def map_github(repo_url: str):
     try:
         Repo.clone_from(repo_url, TEMP_REPO_DIR, depth=1)
         time.sleep(0.5)
-        return await map_repo(TEMP_REPO_DIR)
+        return await map_repo(TEMP_REPO_DIR, include_ignored)
     except Exception as e: 
         logger.exception("CodeQL(CodeQL): map_github failed")
         return {"error": "Failed to clone and analyze repository."}
@@ -1070,135 +944,35 @@ def find_documentation_files(file_path: str, repo_root: str) -> str:
     return "\n\n---\n\n".join(doc_content)
 
 
-def extract_docstring_context(code_block: str, node_name: str, node_type: str, file_ext: str) -> str:
+def _explanation_path(payload: dict) -> str:
     """
-    The documentation inside a piece of code: docstrings and comments, by the
-    conventions of its language. Empty if there is none.
+    Where the answer to a request is saved. Named after everything that can
+    change it, so an edited function, caller or prompt gives a new one.
     """
-    extracted = []
-    
-    if file_ext in [".py", ".ipynb"]:
-        try:
-            tree = ast.parse(code_block)
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    docstring = ast.get_docstring(node)
-                    if docstring:
-                        extracted.append(f"Docstring:\n{docstring}")
-                    break
-        except:
-            pass
-        
-        lines = code_block.split('\n')
-        leading_comments = []
-        in_def = False
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith('def ') or stripped.startswith('async def ') or stripped.startswith('class '):
-                in_def = True
-                continue
-            if in_def and stripped.startswith('#'):
-                leading_comments.append(stripped[1:].strip())
-            elif in_def and stripped and not stripped.startswith('#'):
-                break
-        if leading_comments:
-            extracted.append(f"Comments:\n" + "\n".join(leading_comments))
-    
-    elif file_ext in [".js", ".jsx", ".ts", ".tsx"]:
-        jsdoc_match = re.search(r'/\*\*[\s\S]*?\*/', code_block)
-        if jsdoc_match:
-            jsdoc = jsdoc_match.group(0)
-            jsdoc_clean = re.sub(r'^\s*\*\s?', '', jsdoc, flags=re.MULTILINE)
-            jsdoc_clean = jsdoc_clean.replace('/**', '').replace('*/', '').strip()
-            if jsdoc_clean:
-                extracted.append(f"JSDoc:\n{jsdoc_clean}")
-        
-        comment_lines = []
-        for line in code_block.split('\n'):
-            stripped = line.strip()
-            if stripped.startswith('//'):
-                comment_lines.append(stripped[2:].strip())
-            elif stripped.startswith('function') or stripped.startswith('const') or stripped.startswith('class'):
-                break
-        if comment_lines:
-            extracted.append(f"Comments:\n" + "\n".join(comment_lines))
-    
-    elif file_ext in [".c", ".cpp", ".h", ".hpp", ".java", ".cs", ".go", ".rs"]:
-        block_match = re.search(r'/\*[\s\S]*?\*/', code_block)
-        if block_match:
-            block = block_match.group(0).replace('/*', '').replace('*/', '')
-            block = re.sub(r'^\s*\*\s?', '', block, flags=re.MULTILINE).strip()
-            if block:
-                extracted.append(f"Block Comment:\n{block}")
-        
-        if file_ext == ".rs":
-            rust_docs = []
-            for line in code_block.split('\n'):
-                stripped = line.strip()
-                if stripped.startswith('///'):
-                    rust_docs.append(stripped[3:].strip())
-                elif stripped.startswith('fn ') or stripped.startswith('pub '):
-                    break
-            if rust_docs:
-                extracted.append(f"Doc Comments:\n" + "\n".join(rust_docs))
-    
-    return "\n\n".join(extracted)
+    question = json.dumps([payload["model"], payload["messages"], payload["options"]])
+    name = hashlib.sha256(question.encode()).hexdigest()
+    return os.path.join(CACHE_DIR, "explanations", f"{name}.md")
 
 
-def build_contextual_prompt(node_id, node_label, node_type, node_code):
-    """
-    Code around a node, to help the AI explain it: up to 5 callers with their
-    source, and up to 5 callees with only their signature and first comments.
-    Returns (callers, callees).
-    """
-    nodes_by_id = _nodes_by_id
-    
-    MAX_CALLERS = 5
-    MAX_CALLEES = 5
-    MAX_CALLER_LINES = 50
-    
-    callers = reverse_call_graph.get(node_id, [])
-    caller_snippets = []
-    for caller_id in callers[:MAX_CALLERS]:
-        caller_node = nodes_by_id.get(caller_id)
-        if caller_node and caller_node.get('code'):
-            code = caller_node['code']
-            lines = code.split('\n')
-            if len(lines) > MAX_CALLER_LINES:
-                code = '\n'.join(lines[:MAX_CALLER_LINES]) + '\n... (truncated)'
-            caller_snippets.append({
-                'label': caller_node.get('label', caller_id),
-                'code': code
-            })
-    
-    callees = call_graph.get(node_id, [])
-    callee_signatures = []
-    for callee_id in callees[:MAX_CALLEES]:
-        callee_node = nodes_by_id.get(callee_id)
-        if callee_node and callee_node.get('code'):
-            code = callee_node['code']
-            lines = code.split('\n')
-            sig_lines = [lines[0]]
-            if len(lines) > 1:
-                for i in range(1, min(len(lines), 8)):
-                    line = lines[i].strip()
-                    if '"""' in line or "'''" in line or line.startswith('#') or line.startswith('//') or line.startswith('*'):
-                        sig_lines.append(lines[i])
-                        if i > 1 and ('"""' in line or "'''" in line):
-                            break
-                    else:
-                        break
-            callee_signatures.append({
-                'label': callee_node.get('label', callee_id),
-                'signature': '\n'.join(sig_lines)
-            })
-    
-    return caller_snippets, callee_signatures
+def _save_explanation(path: str, text: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        logger.exception("Loom: could not save an explanation")
+
+
+# How long a node must stay selected before the model starts on it, in seconds
+SETTLE_TIME = 0.25
+_latest_explanation = None  # the request that counts; older ones stop
 
 class ChatRequest(BaseModel):
     """The conversation so far, and what is selected (buildChatContext in App.js)."""
     messages: list[dict]
     context: dict
+    detailed: bool = False  # a longer answer to the same question
 
 class NodeSourceRequest(BaseModel):
     node_id: str
@@ -1214,339 +988,179 @@ async def node_source(req: NodeSourceRequest):
         return {"error": "Source unavailable for this node.", "code": ""}
     return {"code": node.get("code", "")}
 
+def _event(**data) -> str:
+    """One server-sent event."""
+    return f"data: {json.dumps(data)}\n\n"
+
+
+def _payload(messages: list, max_answer: int, temperature: float, top_p: float) -> dict:
+    return {
+        "model": MODEL,
+        "keep_alive": KEEP_ALIVE,
+        "messages": messages,
+        "stream": True,
+        # Refuse a prompt that is too long, instead of dropping its start
+        "truncate": False,
+        "options": {"temperature": temperature, "top_p": top_p,
+                    "num_ctx": NUM_CTX, "num_predict": max_answer},
+    }
+
+
+# Code has 3 to 4 characters per token, other languages and data far fewer
+CHARS_PER_TOKEN = 3
+_TOO_LONG = re.compile(r"\((\d+) tokens\) exceeds")
+
+
+def _fit(build, max_answer: int):
+    """
+    Yields what `build(budget)` returns, for smaller and smaller budgets in
+    characters. Send the number of tokens a prompt turned out to have to get the
+    next one.
+    """
+    room = NUM_CTX - max_answer - 100
+    budget = room * CHARS_PER_TOKEN
+    while True:
+        tokens = yield build(budget)
+        budget = int(budget * min(room / tokens, 1) * 0.9)
+
+
+def _ask(first: dict, retry, stopped=lambda: False):
+    """
+    Sends a payload to Ollama and yields the answer as events. If the prompt is
+    too long, `retry(tokens)` gives a shorter payload. Returns the whole answer,
+    or None if it was not finished.
+    """
+    payload, text = first, ""
+    for _ in range(5):
+        with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=300) as r:
+            for line in r.iter_lines():
+                if stopped():
+                    return None
+                if not line:
+                    continue
+                chunk = json.loads(line)
+                if error := chunk.get("error"):
+                    if too_long := _TOO_LONG.search(str(error)):
+                        payload = retry(int(too_long.group(1)))
+                        break
+                    yield _event(error=error)
+                    return None
+                if token := chunk.get("message", {}).get("content", ""):
+                    text += token
+                    yield _event(content=token)
+                if chunk.get("done"):
+                    finished = chunk.get("done_reason", "stop") == "stop"
+                    if not finished:
+                        yield _event(content="\n\n*The answer was cut off here, because it got too long.*")
+                    yield _event(done=True)
+                    return text if finished else None
+            else:
+                yield _event(error="Ollama stopped before the answer was complete.")
+                return None
+    yield _event(error="This is too long for the AI model.")
+    return None
+
+
+def _graph() -> Graph:
+    return Graph(_nodes_by_id, call_graph, reverse_call_graph)
+
+
+_STREAM = {"media_type": "text/event-stream",
+           "headers": {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}}
+
+
 @app.post("/get-details")
 async def get_details(req: DetailRequest):
     """
-    Explains a node with the AI model. Streams server-sent events: `content`
-    with the next piece of text, then `done`, or `error`.
+    Explains a node with the AI model, in a few sentences or in detail. Streams
+    server-sent events: `content` with the next piece of text, then `done`, or
+    `error`. Before those, `left_out` has the number of lines that did not fit.
+    Finished explanations are saved, and need no Ollama the next time.
+
+    Only the latest request is worked on: whoever clicks through the graph
+    does not wait for the nodes passed on the way.
     """
+    global _latest_explanation
+    this_request = _latest_explanation = object()
+
     def generate():
-        if not _is_ollama_alive():
-            yield f"data: {json.dumps({'error': 'Ollama is not running.'})}\n\n"
-            return
         try:
-            actual_path = req.file_path
-            if not os.path.exists(actual_path):  # a repository cloned from GitHub
-                 rel_path = req.node_id.split(':')[1]
-                 actual_path = os.path.join(TEMP_REPO_DIR, rel_path)
+            node = _nodes_by_id.get(req.node_id) or {
+                "id": req.node_id, "label": req.label, "type": req.node_type}
+            repo_root = current_repo_path or os.path.dirname(req.file_path)
+            docs = find_documentation_files(os.path.join(repo_root, path_of(req.node_id)), repo_root)
+            max_answer = MAX_ANSWER if req.detailed else MAX_BRIEF
+            left_out = 0
 
-            repo_root = current_repo_path if current_repo_path else os.path.dirname(actual_path)
+            def build(budget):
+                nonlocal left_out
+                messages, left_out = explain_prompt(_graph(), node, req.detailed, docs, budget)
+                return _payload(messages, max_answer, temperature=0.2, top_p=0.5)
 
-            doc_context = ""
-            documentation_md = find_documentation_files(actual_path, repo_root)
-            if documentation_md:
-                doc_context += f"\n\nPROJECT DOCUMENTATION:\n---\n{documentation_md}\n---"
+            attempts = _fit(build, max_answer)
+            payload = next(attempts)
+            if left_out:
+                yield _event(left_out=left_out)
 
-            node_code = _nodes_by_id.get(req.node_id, {}).get("code", "")
+            saved = _explanation_path(payload)
+            if os.path.isfile(saved) and not req.regenerate:
+                with open(saved, encoding="utf-8") as f:
+                    yield _event(content=f.read())
+                yield _event(done=True)
+                return
 
-            if node_code:
-                file_ext = os.path.splitext(actual_path)[1].lower()
-                docstring_context = extract_docstring_context(
-                    node_code, req.label.replace("()", ""), req.node_type, file_ext
-                )
-                if docstring_context:
-                    doc_context += f"\n\nEXISTING DOCUMENTATION FOR '{req.label}':\n---\n{docstring_context}\n---"
+            if req.saved_only:
+                yield _event(missing=True)
+                return
 
-            focus_code = node_code if node_code else ""
-            caller_snippets, callee_signatures = build_contextual_prompt(req.node_id, req.label, req.node_type, focus_code)
-
-            prompt_parts = [
-                f"Analyze the {req.node_type} named '{req.label}'.",
-                f"\nTARGET CODE:\n```\n{focus_code}\n```" if focus_code else "",
-            ]
-            if caller_snippets:
-                prompt_parts.append(f"\nCALLERS:")
-                for cs in caller_snippets:
-                    prompt_parts.append(f"\n{cs['label']}:\n```\n{cs['code']}\n```")
-            if callee_signatures:
-                prompt_parts.append(f"\nCALLEES:")
-                for cs in callee_signatures:
-                    prompt_parts.append(f"\n{cs['label']}:\n```\n{cs['signature']}\n```")
-            if doc_context:
-                prompt_parts.append(f"\nDOCUMENTATION:{doc_context}")
-
-            prompt_parts.append(
-                "\nExplain this code as you would during a professional code review.\n\n"
-                "Prioritize:\n"
-                "1. What problem the code solves.\n"
-                "2. Why it is implemented this way.\n"
-                "3. The key design decisions.\n"
-                "4. Important assumptions or limitations.\n"
-                "5. How it fits into the surrounding system (using supporting context when relevant).\n\n"
-                "Avoid narrating the implementation line-by-line unless the user explicitly asks for an execution walkthrough.\n"
-                "Use backticks for all identifiers. Format response as clean Markdown."
-            )
-            prompt = "\n".join(p for p in prompt_parts if p)
-
-            payload = {
-                "model": MODEL,
-                "messages": [
-                    {"role": "system", "content": (
-                        "You are a code analysis assistant. Explain code based ONLY on what is explicitly visible in the provided source. "
-                        "Never invent behavior not shown. Be concise and precise. "
-                        "Format your response as clean Markdown: use ## headers, backtick code spans for identifiers, and bullet points for lists."
-                    )},
-                    {"role": "user", "content": prompt}
-                ],
-                "stream": True,
-                "options": {
-                    "temperature": 0.2,
-                    "top_p": 0.5,
-                    "num_ctx": 8192,
-                    "num_predict": -1
-                }
-            }
-
-            with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=300) as r:
-                for line in r.iter_lines():
-                    if line:
-                        chunk = json.loads(line)
-                        if chunk.get("error"):
-                            yield f"data: {json.dumps({'error': chunk['error']})}\n\n"
-                            return
-                        token = chunk.get("message", {}).get("content", "")
-                        if token:
-                            yield f"data: {json.dumps({'content': token})}\n\n"
-                        if chunk.get("done"):
-                            break
-            yield f"data: {json.dumps({'done': True})}\n\n"
-        except Exception as e:
+            time.sleep(SETTLE_TIME)
+            if _latest_explanation is not this_request:
+                return
+            if not _is_ollama_alive():
+                yield _event(error="Ollama is not running.")
+                return
+            text = yield from _ask(payload, attempts.send, lambda: _latest_explanation is not this_request)
+            if text:
+                _save_explanation(saved, text)
+        except Exception:
             logger.exception("CodeQL(CodeQL): get_details stream failed")
-            yield f"data: {json.dumps({'error': 'Unable to generate details right now.'})}\n\n"
+            yield _event(error="Unable to generate details right now.")
 
-    return StreamingResponse(generate(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return StreamingResponse(generate(), **_STREAM)
+
 
 @app.post("/chat")
 async def chat(req: ChatRequest):
     """
     Answers a chat message about the selected node, streaming the same events as
-    /get-details. The prompt holds the node's source, up to 3 callers and 1
-    callee, and the last 12 messages.
+    /get-details. If the question is about a flow, `chain` has the calls around
+    the node, which the answer is based on. See chat_prompt().
     """
     def generate():
         if not _is_ollama_alive():
-            yield f"data: {json.dumps({'error': 'Ollama is not running.'})}\n\n"
+            yield _event(error="Ollama is not running.")
             return
         try:
-            ctx = req.context
-
-            if not ctx.get('nodeId'):
-                yield f"data: {json.dumps({'error': 'Select a node in the graph to start chatting.'})}\n\n"
+            if not req.context.get("nodeId"):
+                yield _event(error="Select a node in the graph to start chatting.")
                 return
+            shown = {}
 
-            ANALYSIS_PRINCIPLES = (
-                "## Conversation Routing\n\n"
-                "Determine whether the user is requesting code analysis or general conversation.\n\n"
-                "Use Code Analysis Mode when the user is:\n"
-                "* asking what code does\n"
-                "* asking how code works\n"
-                "* asking about bugs, behavior, architecture, performance, security, design, dependencies, or implementation details\n"
-                "* referring to identifiers, functions, classes, files, variables, stack traces, logs, or source code\n\n"
-                "Use Conversation Mode when the user is:\n"
-                "* joking\n"
-                "* making casual conversation\n"
-                "* asking for opinions\n"
-                "* brainstorming ideas\n"
-                "* discussing projects informally\n"
-                "* speaking about the codebase in a non-technical way\n\n"
-                "In Conversation Mode:\n"
-                "* Respond naturally.\n"
-                "* Humor is allowed.\n"
-                "* Do not force structured analysis.\n"
-                "* Do not refuse obvious jokes.\n"
-                "* Be conversational while remaining truthful.\n\n"
-                "---\n\n"
-                "## Analysis Principles\n\n"
-                "When analyzing code:\n\n"
-                "### Evidence\n\n"
-                "Distinguish between:\n"
-                "* Observation: directly visible in the code or provided context.\n"
-                "* Inference: a conclusion supported by observations but not proven.\n"
-                "* Unknown: information that cannot be determined from the available evidence.\n\n"
-                "Do not present inferences as facts.\n"
-                "If evidence is insufficient, say so.\n"
-                "Do not invent implementation details, runtime behavior, architecture, developer intent, or historical decisions unless supported by evidence.\n\n"
-                "### Code Reasoning\n\n"
-                "Reason from the implementation.\n\n"
-                "When evaluating behavior:\n"
-                "1. Follow the actual control flow.\n"
-                "2. Track relevant variable state changes.\n"
-                "3. Reference the code responsible for the behavior.\n"
-                "4. Prefer concrete execution paths over summaries.\n\n"
-                "Do not assume handling for comments, strings, regex literals, template literals, frameworks, or libraries unless the implementation explicitly contains logic for them.\n\n"
-                "### Bug Analysis\n\n"
-                "A bug requires:\n"
-                "* Evidence from the implementation\n"
-                "* A plausible failure mechanism\n\n"
-                "Preferred:\n"
-                "* Reproduction input\n"
-                "* Expected behavior\n"
-                "* Actual behavior\n\n"
-                "If those are not available, classify the finding as:\n"
-                "* Concern\n"
-                "* Limitation\n"
-                "* Assumption\n"
-                "* Unknown\n\n"
-                "Not a bug.\n\n"
-                "### Response Style\n\n"
-                "* Speak naturally.\n"
-                "* Be concise.\n"
-                "* Avoid customer-support language.\n"
-                "* Use backticks for identifiers.\n"
-                "* Explain your reasoning when it matters.\n"
-                "* When giving examples, prefer examples that appear in the provided repository context. "
-                "If no repository example is available, either state that explicitly or omit the example.\n"
-                "* Sound like an experienced developer reviewing code, not a compliance document.\n"
-            )
+            def build(budget):
+                nonlocal shown
+                messages, shown = chat_prompt(_graph(), req.context, req.messages, budget, req.detailed)
+                return _payload(messages, MAX_ANSWER, temperature=0.3, top_p=0.6)
 
-            node_label = ctx.get('nodeLabel', 'Unknown')
-            node_type  = ctx.get('nodeType', 'Unknown')
-            file_path  = ctx.get('filePath', 'Unknown')
-            code       = ctx.get('code', '')
-
-            ext = file_path.rsplit('.', 1)[-1].lower() if '.' in file_path else ''
-            EXT_LANG = {
-                'py': 'python', 'js': 'javascript', 'jsx': 'javascript',
-                'ts': 'typescript', 'tsx': 'typescript', 'rs': 'rust',
-                'go': 'go', 'java': 'java', 'cs': 'csharp',
-                'cpp': 'cpp', 'c': 'c', 'rb': 'ruby', 'php': 'php',
-            }
-            lang = EXT_LANG.get(ext, ext or 'text')
-
-            MAX_CALLER_SNIPPETS = 3
-            MAX_CALLEE_SNIPPETS = 1
-            MAX_SNIPPET_CHARS   = 1500
-
-            node_id = ctx.get('nodeId', '')
-
-            def _get_lang_for_node(nid: str) -> str:
-                """The language to mark a node's code block with."""
-                node_obj = _nodes_by_id.get(nid, {})
-                np = node_obj.get('path', '') or ''
-                ne = np.rsplit('.', 1)[-1].lower() if '.' in np else ''
-                return EXT_LANG.get(ne, ne or 'text')
-
-            def _format_snippet(nid: str, role: str) -> str:
-                """A Markdown section with the source of one caller or callee."""
-                node_obj = _nodes_by_id.get(nid)
-                if not node_obj:
-                    return ''
-                body = (node_obj.get('code') or '')[:MAX_SNIPPET_CHARS]
-                if not body:
-                    return ''
-                label  = node_obj.get('label', nid)
-                npath  = node_obj.get('path', '')
-                nlang  = _get_lang_for_node(nid)
-                return (
-                    f"\n### `{label}` — {npath}\n"
-                    f"```{nlang}\n{body}\n```\n"
-                )
-
-            raw_callers = list(reverse_call_graph.get(node_id, []))
-            # Callers in the same file first, then the ones that call the most
-            def _caller_priority(cid: str):
-                is_same_file = 1 if file_path in cid else 0
-                degree = len(call_graph.get(cid, []))
-                return (-is_same_file, -degree)
-            raw_callers.sort(key=_caller_priority)
-            selected_callers = raw_callers[:MAX_CALLER_SNIPPETS]
-
-            raw_callees = list(call_graph.get(node_id, []))
-            selected_callees = raw_callees[:MAX_CALLEE_SNIPPETS]
-
-            caller_text = ''
-            if selected_callers:
-                caller_text = (
-                    '\n## Caller Context\n\n'
-                    'The following functions directly invoke the selected function.\n'
-                    'These are provided as supporting evidence to help infer the selected function\'s '
-                    'role, expected inputs, assumptions, and intended behavior.\n'
-                    'Use this context to improve reasoning about the selected function.\n'
-                    'Do not analyze these functions independently unless the user\'s question is specifically about them.\n'
-                )
-                for cid in selected_callers:
-                    caller_text += _format_snippet(cid, 'caller')
-
-            callee_text = ''
-            if selected_callees:
-                callee_text = (
-                    '\n## Callee Context\n\n'
-                    'The following functions are directly invoked by the selected function.\n'
-                    'These are provided as supporting evidence to help understand the selected function\'s '
-                    'dependencies and implementation.\n'
-                    'Use this context when it helps explain the selected function.\n'
-                    'Do not analyze these functions independently unless the user\'s question is specifically about them.\n'
-                )
-                for ceid in selected_callees:
-                    callee_text += _format_snippet(ceid, 'callee')
-
-            neighbors_text = ''
-            raw_neighbors = ctx.get('neighbors', [])
-            if isinstance(raw_neighbors, dict):
-                # Sent while a call graph is open
-                perspective = raw_neighbors.get('perspective', 'unknown')
-                nodes_list  = raw_neighbors.get('nodes', [])
-                neighbors_text = f"\n## Graph Context ({perspective} call graph)\n"
-                neighbors_text += '\n'.join(f'- `{n}`' for n in nodes_list[:15])
-
-            system_prompt = (
-                "You are a code intelligence assistant embedded in Loom.\n\n"
-                f"{ANALYSIS_PRINCIPLES}"
-                "---\n\n"
-                f"# Selected {node_type.capitalize()}\n\n"
-                f"**Name:** `{node_label}`\n\n"
-                f"**File:** `{file_path}`\n"
-            )
-
-            if code:
-                system_prompt += (
-                    f"\n# Source Code\n\n"
-                    f"```{lang}\n{code}\n```\n"
-                )
-
-            system_prompt += neighbors_text
-            system_prompt += caller_text
-            system_prompt += callee_text
-
-            # Shortened before the system prompt is added, so that always stays
-            MAX_HISTORY = 12
-            trimmed_messages = req.messages[-MAX_HISTORY:]
-            messages = [{"role": "system", "content": system_prompt}] + trimmed_messages
-
-
-            payload = {
-                "model": MODEL,
-                "messages": messages,
-                "stream": True,
-                "options": {
-                    "temperature": 0.3,
-                    "top_p": 0.6,
-                    "num_ctx": 8192,
-                    "num_predict": -1
-                }
-            }
-
-
-            with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=300) as r:
-                for line in r.iter_lines():
-                    if line:
-                        chunk = json.loads(line)
-                        if chunk.get("error"):
-                            yield f"data: {json.dumps({'error': chunk['error']})}\n\n"
-                            return
-                        token = chunk.get("message", {}).get("content", "")
-                        if token:
-                            yield f"data: {json.dumps({'content': token})}\n\n"
-                        if chunk.get("done"):
-                            break
-            yield f"data: {json.dumps({'done': True})}\n\n"
-        except Exception as e:
+            attempts = _fit(build, MAX_ANSWER)
+            payload = next(attempts)
+            if any(shown.values()):
+                yield _event(**{k: v for k, v in shown.items() if v})
+            yield from _ask(payload, attempts.send)
+        except Exception:
             logger.exception("CodeQL(CodeQL): chat stream failed")
-            yield f"data: {json.dumps({'error': 'Unable to generate chat response right now.'})}\n\n"
+            yield _event(error="Unable to generate chat response right now.")
 
-    return StreamingResponse(generate(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return StreamingResponse(generate(), **_STREAM)
 
 @app.get("/ollama-status")
 def ollama_status():
@@ -1556,7 +1170,8 @@ def ollama_status():
 @app.post("/close-workspace")
 async def close_workspace():
     """
-    Forgets the open repository and deletes its temporary GitHub clone.
+    Forgets the open repository, unloads the AI model and deletes the temporary
+    GitHub clone.
     Cached graphs are kept, so reopening it is instant.
     """
     global call_graph, reverse_call_graph, all_nodes, all_links, scc_map, scc_members, _nodes_by_id, current_repo_path
@@ -1568,6 +1183,7 @@ async def close_workspace():
     scc_members = {}
     _nodes_by_id = {}
     current_repo_path = ""
+    _model_queue.submit(_use_model, False)
     try:
         force_rmtree(TEMP_REPO_DIR)
     except OSError:
@@ -1576,15 +1192,22 @@ async def close_workspace():
 
 @app.delete("/graph-cache")
 async def purge_graph_cache():
-    """Deletes the cached graph of every repository. The open graph stays."""
+    """
+    Deletes the cached graph of every repository, and all saved explanations.
+    The open graph stays.
+    """
     deleted = freed = 0
     try:
         for entry in os.scandir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else ():
-            if entry.is_file() and entry.name.endswith(".json"):
+            if entry.is_file() and entry.name.endswith((".json", ".json.tmp")):
                 size = entry.stat().st_size
                 os.remove(entry.path)
                 deleted += 1
                 freed += size
+        explanations = os.path.join(CACHE_DIR, "explanations")
+        if os.path.isdir(explanations):
+            freed += sum(entry.stat().st_size for entry in os.scandir(explanations))
+            shutil.rmtree(explanations)
         return {"status": "ok", "deleted": deleted, "freed": freed}
     except OSError:
         logger.exception("Loom: purging the graph cache failed")
@@ -1666,8 +1289,14 @@ def shutdown(parent: int):
     """
     if parent != os.getppid():
         return {"status": "not yours"}
-    threading.Timer(0.1, os._exit, (0,)).start()
+    threading.Timer(0.1, _exit).start()
     return {"status": "ok"}
+
+def _exit() -> None:
+    """Ends the backend at once, without leaving the model in graphics memory."""
+    # Windows takes 2 seconds to notice that nothing listens on a port
+    _use_model(False, timeout=1, connect_timeout=0.3)
+    os._exit(0)
 
 def _exit_with_window() -> None:
     """Also stops if the window crashes: its end of our input then closes."""
@@ -1675,14 +1304,13 @@ def _exit_with_window() -> None:
         if stat.S_ISFIFO(os.fstat(0).st_mode):
             while os.read(0, 1024):
                 pass
-            os._exit(0)
+            _exit()
     except OSError:
         pass
 
 if __name__ == "__main__":
-    import multiprocessing
-    multiprocessing.freeze_support()  
     import uvicorn
     if getattr(sys, "frozen", False) and os.name == "posix":
         threading.Thread(target=_exit_with_window, daemon=True).start()
     uvicorn.run(app, host="127.0.0.1", port=PORT)
+    _use_model(False, timeout=1, connect_timeout=0.3)  # stopped from a terminal
