@@ -120,6 +120,17 @@ const TreeItem = React.memo(function TreeItem({ node, depth, ...shared }) {
   );
 });
 
+/** Names what a scan left out, for the tooltip. */
+function leftOutText(skipped, minified) {
+  const list = (title, names, count) => count > 0
+    ? [title, ...names, ...(count > names.length ? [`and ${count - names.length} more`] : [])].join('\n')
+    : '';
+  return [
+    list('Ignored by Git:', skipped?.paths || [], skipped?.count || 0),
+    list('Minified, so shown without symbols:', minified.slice(0, 10), minified.length),
+  ].filter(Boolean).join('\n\n');
+}
+
 /** A copy of a Set, with the value added or, if it was there, removed. */
 function toggled(set, value) {
   const next = new Set(set);
@@ -131,6 +142,7 @@ function Sidebar({
   nodes, selectedNodeId, onNodeSelect, workspaceName, collapsed, onToggleCollapse, width,
   hiddenLangs, onHiddenLangsChange, hiddenTypes, onHiddenTypesChange,
   showRelationships, onShowRelationshipsChange,
+  skipped, includeIgnored, onToggleIgnored,
 }) {
   const [search, setSearch] = useState('');
   const [showFilter, setShowFilter] = useState(false);
@@ -145,6 +157,9 @@ function Sidebar({
     const types = new Set(nodes.filter(isSymbol).map(n => n.type));
     return Object.keys(NODE_TYPES).filter(type => types.has(type));
   }, [nodes]);
+
+  const minified = useMemo(() => nodes.filter(n => n.minified).map(n => n.id.slice('file:'.length)), [nodes]);
+  const skippedCount = (skipped?.count || 0) + minified.length;
 
   const query = search.trim().toLowerCase();
   // Node IDs are `type:path:name`
@@ -266,6 +281,17 @@ function Sidebar({
           />
         ))}
       </div>
+
+      {(skippedCount > 0 || includeIgnored) && (
+        <button
+          className="sidebar-skipped"
+          onClick={onToggleIgnored}
+          title={includeIgnored ? 'Leave out files that Git ignores, and minified code' : leftOutText(skipped, minified)}
+        >
+          {includeIgnored ? 'Everything is shown' : `${skippedCount} left out`}
+          <span className="sidebar-skipped-action">{includeIgnored ? 'Hide ignored' : 'Show all'}</span>
+        </button>
+      )}
     </div>
   );
 }

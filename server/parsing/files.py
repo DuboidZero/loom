@@ -191,9 +191,22 @@ _REGEX_LANGS = {
     '.r': 'r', '.pl': 'perl', '.pm': 'perl',
 }
 
-def parse_file_structure(file_path: str, base_path: str) -> tuple:
+def _is_minified(name: str, source: str) -> bool:
+    """
+    True for code that a tool packed into a few very long lines. Its thousands
+    of one-letter functions are of no use in a graph. Long lines of data, such
+    as an embedded image, do not count.
+    """
+    if ".min." in name:
+        return True
+    return len(source) > 20_000 and sum(
+        line.count(";") for line in source.split("\n") if len(line) > 500) > 200
+
+
+def parse_file_structure(file_path: str, base_path: str, include_minified: bool = False) -> tuple:
     """
     Parses a single file into (nodes, links), starting with the file's own node.
+    Minified code only gets that one, marked as such, unless it is asked for.
     Python uses `ast`, most languages use tree-sitter, the rest use regex.
     """
     rel_path = os.path.relpath(file_path, base_path).replace('\\', '/')
@@ -214,6 +227,10 @@ def parse_file_structure(file_path: str, base_path: str) -> tuple:
     except Exception:
         return [file_node], []
 
+    if not include_minified and _is_minified(file_node['label'], source):
+        file_node['minified'] = True
+        return [file_node], []
+
     ext = os.path.splitext(file_path)[1].lower()
     graph = FileGraph(rel_path, file_id)
     try:
@@ -232,5 +249,4 @@ def parse_file_structure(file_path: str, base_path: str) -> tuple:
 
 def process_file_wrapper(args):
     """parse_file_structure() for Pool, which passes a single argument."""
-    file_path, base_path = args
-    return parse_file_structure(file_path, base_path)
+    return parse_file_structure(*args)

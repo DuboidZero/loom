@@ -19,6 +19,7 @@ import BottomDock from './BottomDock';
 
 const LAST_WORKSPACE_KEY = 'loom_last_workspace';
 const OLLAMA_OFFLINE = 'Ollama is not running'; // how the backend says so
+const NOTHING_SKIPPED = { count: 0, paths: [] };
 const CALL_PANEL_WIDTH = 'min(400px, 50%)';
 
 /** True for a github.com address, with or without `https://` in front. */
@@ -442,6 +443,8 @@ export default function App() {
   // The open repository
   const [nodes, setNodes] = useState([]);
   const [links, setLinks] = useState([]);
+  const [skipped, setSkipped] = useState(NOTHING_SKIPPED); // what Git ignores
+  const [includeIgnored, setIncludeIgnored] = useState(false);
   const [repoPath, setRepoPath] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -1352,6 +1355,7 @@ export default function App() {
       inspectNode(node);
     }
   });
+  const toggleIgnored = useStable(() => triggerScan(repoPath, !includeIgnored));
   const toggleSidebar = useCallback(() => setSidebarCollapsed(c => !c), []);
 
   // Stable, or the installers would run their checks on every render
@@ -1367,8 +1371,11 @@ export default function App() {
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  /** Opens a repository, given as a folder or a GitHub address, and remembers it. */
-  const triggerScan = useCallback(async (path) => {
+  /**
+   * Opens a repository, given as a folder or a GitHub address, and remembers it.
+   * `withIgnored` also scans files that Git ignores.
+   */
+  const triggerScan = useCallback(async (path, withIgnored = false) => {
     if (!path) return;
     const scanId = ++scanIdRef.current;
     setLoading(true);
@@ -1381,6 +1388,7 @@ export default function App() {
     if (isGithubRepositoryUrl(path)) {
       endpoint = `${API}/map-github?repo_url=${encodeURIComponent(path.trim())}`;
     }
+    if (withIgnored) endpoint += '&include_ignored=true';
     try {
       await backendReady();
       const res = await fetch(endpoint);
@@ -1389,6 +1397,8 @@ export default function App() {
       if (data.error) throw new Error(data.error);
       setNodes(uniqueNodes(data.nodes || []));
       setLinks(data.links || []);
+      setSkipped(data.skipped || NOTHING_SKIPPED);
+      setIncludeIgnored(withIgnored);
       setRepoPath(path);
       localStorage.setItem(LAST_WORKSPACE_KEY, path);
       saveRecentWorkspace(path);
@@ -1474,6 +1484,9 @@ export default function App() {
               onHiddenTypesChange={setHiddenTypes}
               showRelationships={showRelationships}
               onShowRelationshipsChange={setShowRelationships}
+              skipped={skipped}
+              includeIgnored={includeIgnored}
+              onToggleIgnored={toggleIgnored}
               workspaceName={workspaceName}
               collapsed={sidebarCollapsed}
               onToggleCollapse={toggleSidebar}

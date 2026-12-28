@@ -74,3 +74,21 @@ test('selecting renders only the files it concerns', () => {
   expect(screen.getByText('f1.py').parentElement).not.toHaveClass('tree-row--active');
   rows.mockRestore();
 });
+
+test('says what a scan left out, and offers to show it', () => {
+  const onToggle = jest.fn();
+  const props = { nodes, onNodeSelect: () => {}, hiddenLangs: new Set(), hiddenTypes: new Set(), onToggleIgnored: onToggle };
+  const { rerender } = render(<Sidebar {...props} skipped={{ count: 0, paths: [] }} />);
+  expect(screen.queryByText('Show all')).toBeNull();
+
+  const packed = { ...node('file:lib.min.js', 'file', 'lib.min.js'), minified: true };
+  rerender(<Sidebar {...props} nodes={[...nodes, packed]} skipped={{ count: 3, paths: ['dist2/', 'b.py'] }} />);
+  const button = screen.getByText(/4 left out/);
+  expect(button.title).toBe(
+    'Ignored by Git:\ndist2/\nb.py\nand 1 more\n\nMinified, so shown without symbols:\nlib.min.js');
+  fireEvent.click(button);
+  expect(onToggle).toHaveBeenCalled();
+
+  rerender(<Sidebar {...props} includeIgnored />);
+  expect(screen.getByText('Hide ignored')).toBeInTheDocument();
+});

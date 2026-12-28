@@ -16,7 +16,8 @@ import os, re, ast, json, shutil, requests, stat, time, sys, hashlib, logging, t
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-import git 
+import git
+from gitignore import kept_files
 from parsing import process_file_wrapper, resolve_calls
 from git import Repo
 from fastapi import FastAPI, Request
@@ -30,7 +31,7 @@ from multiprocessing import Pool, cpu_count
 
 # Scanned graphs are kept on disk, so an unchanged repository reopens instantly
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".loom", "graph_cache")
-CACHE_VERSION = 3  # raise this whenever nodes or links change shape
+CACHE_VERSION = 4  # raise this whenever nodes or links change shape
 
 _cache_lock = threading.Lock()  # one cache file is written at a time
 
@@ -47,7 +48,7 @@ def _compute_fingerprint(file_paths: list) -> str:
     """
     if not file_paths:
         return "empty"
-    mtimes = [os.path.getmtime(fp) for fp, _ in file_paths]
+    mtimes = [os.path.getmtime(fp) for fp, *_ in file_paths]
     return f"{len(file_paths)}:{max(mtimes):.6f}"
 
 def _try_load_cache(repo_path: str, fingerprint: str) -> dict | None:
@@ -164,9 +165,9 @@ def _is_venv_dir(dir_path: str) -> bool:
 
 def _load_gitignore_dirs(repo_path: str) -> set:
     """
-    Folder names to skip, from the .gitignore in `repo_path`. Only plain names
-    such as `/dist` or `loom-venv/` count. Lines with globs, nested paths or
-    negations are left out, since they need real gitignore matching.
+    Folder names to skip, from the .gitignore in `repo_path`. Only used when Git
+    itself cannot be asked, so only plain names such as `/dist` or `loom-venv/`
+    count.
     """
     gitignore_path = os.path.join(repo_path, ".gitignore")
     extra = set()
@@ -207,32 +208,44 @@ VALID_EXTS = frozenset({
 })
 
 
-def _collect_files(repo_path: str) -> list:
+def _collect_files(repo_path: str, include_ignored: bool = False) -> tuple:
     """
-    Every source file to analyse, as (file path, repository path) pairs.
+    Every source file to analyse, as arguments for process_file_wrapper(), and
+    the files and folders left out because Git ignores them.
 
-    Skips hidden folders, IGNORE_DIRS, folders named in the .gitignore, and
-    Python virtual environments.
+    Always skips hidden folders, IGNORE_DIRS and Python virtual environments.
     """
-    gitignore_dirs = _load_gitignore_dirs(repo_path)
-    combined_ignore = IGNORE_DIRS | gitignore_dirs
+    kept = None if include_ignored else kept_files(repo_path)
+    ignored_names = set() if include_ignored or kept is not None else _load_gitignore_dirs(repo_path)
+    kept_dirs = set()
+    for path in kept or ():
+        folder = os.path.dirname(path)
+        while folder not in kept_dirs and len(folder) >= len(repo_path):
+            kept_dirs.add(folder)
+            folder = os.path.dirname(folder)
 
     file_paths = []
-    for root, dirs, files in os.walk(repo_path):
-        # Changed in place, which stops os.walk from entering the others
-        dirs[:] = [
-            d for d in dirs
-            if d not in combined_ignore
-            and not d.startswith(".")
-            and not d.endswith(".egg-info")
-            and not _is_venv_dir(os.path.join(root, d))
-        ]
-        for file in files:
-            if file in IGNORE_FILES:
+    skipped = []
+    for root, dirs, files in os.walk(os.path.normpath(repo_path)):
+        entered = []
+        for d in dirs:
+            path = os.path.join(root, d)
+            if d in IGNORE_DIRS or d.startswith(".") or d.endswith(".egg-info") or _is_venv_dir(path):
                 continue
-            if os.path.splitext(file)[1].lower() in VALID_EXTS:
-                file_paths.append((os.path.join(root, file), repo_path))
-    return file_paths
+            if d in ignored_names or (kept is not None and path not in kept_dirs and os.listdir(path)):
+                skipped.append(os.path.relpath(path, repo_path).replace("\\", "/") + "/")
+                continue
+            entered.append(d)
+        dirs[:] = entered  # changed in place, which stops os.walk from entering the others
+        for file in files:
+            path = os.path.join(root, file)
+            if file in IGNORE_FILES or os.path.splitext(file)[1].lower() not in VALID_EXTS:
+                continue
+            if kept is not None and path not in kept:
+                skipped.append(os.path.relpath(path, repo_path).replace("\\", "/"))
+                continue
+            file_paths.append((path, repo_path, include_ignored))
+    return file_paths, skipped
 
 
 def _allowed_roots() -> list:
@@ -354,12 +367,14 @@ _BACKEND_FIELDS = frozenset({"code", "refs", "path", "qualname", "line", "end_li
 # Large repositories have hundreds of thousands of calls, more than the window
 # can hold. Call graphs and the AI use the full set kept here.
 MAX_FRONTEND_LINKS = 50_000
+MAX_SKIPPED_SHOWN = 30
 
 
-def _graph_response(nodes: list, links: list) -> JSONResponse:
+def _graph_response(nodes: list, links: list, skipped: list) -> JSONResponse:
     """
     A graph for the window: nodes without their source and other fields it does
-    not use, and only the call links, since nodes already name their parent.
+    not use, only the call links, since nodes already name their parent, and
+    what was left out of the scan.
 
     Returned as a finished response, since FastAPI would otherwise check every
     value of what is plain data already.
@@ -369,7 +384,8 @@ def _graph_response(nodes: list, links: list) -> JSONResponse:
         print(f"Loom: Capping call links {len(calls)} -> {MAX_FRONTEND_LINKS} for frontend")
         calls = calls[:MAX_FRONTEND_LINKS]
     lean = [{k: v for k, v in n.items() if k not in _BACKEND_FIELDS} for n in nodes]
-    return JSONResponse({"nodes": lean, "links": calls})
+    return JSONResponse({"nodes": lean, "links": calls,
+                         "skipped": {"count": len(skipped), "paths": skipped[:MAX_SKIPPED_SHOWN]}})
 
 
 def _link_calls(nodes: list) -> list:
@@ -441,7 +457,7 @@ MIN_BYTES_FOR_WORKERS = 500_000
 
 def _parse_files(file_paths: list) -> list:
     """Parses every file, spread over the processor's threads for all but small repositories."""
-    sizes = [os.path.getsize(path) for path, _ in file_paths]
+    sizes = [os.path.getsize(path) for path, *_ in file_paths]
     if sum(sizes) < MIN_BYTES_FOR_WORKERS:
         return [process_file_wrapper(args) for args in file_paths]
 
@@ -457,12 +473,13 @@ def _parse_files(file_paths: list) -> list:
 
 
 @app.get("/map-repo")
-async def map_repo(path: str):
+async def map_repo(path: str, include_ignored: bool = False):
     """
     Scans a local repository and returns its nodes and links.
 
     Files are parsed in parallel, then calls are linked and cycles found. The
     result is cached, and an unchanged repository is served from that cache.
+    `include_ignored` adds files that Git ignores, and symbols of minified code.
     """
     global call_graph, reverse_call_graph, all_nodes, current_repo_path, all_links, scc_map, scc_members
     safe_path = _resolve_repo_path(path)
@@ -477,10 +494,11 @@ async def map_repo(path: str):
     clean_path = safe_path.replace("\\", "/")
     current_repo_path = clean_path
     local_all_nodes.append({"id": "repo-root", "label": "ROOT", "type": "root"})
-    file_paths = _collect_files(clean_path)
+    file_paths, skipped = _collect_files(clean_path, include_ignored)
+    cache_name = clean_path + ("|all" if include_ignored else "")
     
     fingerprint = _compute_fingerprint(file_paths)
-    cached = _try_load_cache(clean_path, fingerprint)
+    cached = _try_load_cache(cache_name, fingerprint)
     if cached:
         print(f"Loom: Cache HIT for {clean_path} ({len(file_paths)} files)")
         all_nodes = cached["nodes"]
@@ -492,7 +510,7 @@ async def map_repo(path: str):
         scc_members = {int(k): v for k, v in cached["scc_members"].items()}
         _rebuild_nodes_by_id()
         _model_queue.submit(_use_model, True)
-        return _graph_response(all_nodes, all_links)
+        return _graph_response(all_nodes, all_links, skipped)
 
     print(f"Loom: Cache MISS — full scan of {len(file_paths)} files")
 
@@ -514,10 +532,10 @@ async def map_repo(path: str):
     _rebuild_nodes_by_id()
 
     _model_queue.submit(_use_model, True)
-    response = _graph_response(local_all_nodes, all_links)
+    response = _graph_response(local_all_nodes, all_links, skipped)
     # The window does not have to wait for the cache
     response.background = BackgroundTask(
-        _save_cache, clean_path, fingerprint, local_all_nodes, all_links,
+        _save_cache, cache_name, fingerprint, local_all_nodes, all_links,
         call_graph, reverse_call_graph, scc_map, scc_members)
     return response
 
@@ -819,7 +837,7 @@ def build_forward_call_flow(function_id: str, max_depth: int, max_nodes: int):
 
 
 @app.get("/map-github")
-async def map_github(repo_url: str):
+async def map_github(repo_url: str, include_ignored: bool = False):
     """
     Clones a GitHub repository, latest commit only, and scans it like any
     local folder. The clone lasts until the workspace is closed.
@@ -831,7 +849,7 @@ async def map_github(repo_url: str):
     try:
         Repo.clone_from(repo_url, TEMP_REPO_DIR, depth=1)
         time.sleep(0.5)
-        return await map_repo(TEMP_REPO_DIR)
+        return await map_repo(TEMP_REPO_DIR, include_ignored)
     except Exception as e: 
         logger.exception("CodeQL(CodeQL): map_github failed")
         return {"error": "Failed to clone and analyze repository."}
