@@ -15,6 +15,15 @@ This file is automatically updated by [Release Please](https://github.com/google
 
 The following entries were written manually before automated changelogs were introduced.
 
+## [5.3.1](https://github.com/DuboidZero/loom/compare/loom-v5.3.0...loom-v5.3.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* say in plain words why Git could not be downloaded ([709c3d6](https://github.com/DuboidZero/loom/commit/709c3d697a21d4c0196a213a77d93d9ff67e8ce1))
+* security updates for the code viewer and other packages ([69daf43](https://github.com/DuboidZero/loom/commit/69daf433f94a448fc4d08a3c334946d16f54ebdd))
+* security updates, and plain words when Git cannot be downloaded ([710d42b](https://github.com/DuboidZero/loom/commit/710d42b17ede7e45f3b03008e4c88fe3b2360cdc))
+
 ## [5.3.0](https://github.com/DuboidZero/loom/compare/loom-v5.2.0...loom-v5.3.0) (2026-12-28)
 
 
