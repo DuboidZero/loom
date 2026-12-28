@@ -408,8 +408,8 @@ class DetailRequest(BaseModel):
     node_id: str
     label: str
     node_type: str
-    file_path: str 
-    code: str = ""
+    file_path: str
+    detailed: bool = False  # the full explanation instead of a short one
 
 class ReverseCallFlowRequest(BaseModel):
     function_id: str
@@ -990,6 +990,48 @@ def extract_docstring_context(code_block: str, node_name: str, node_type: str, f
     return "\n\n".join(extracted)
 
 
+# Limits in tokens, only to stop an answer that never ends: a short explanation
+# takes about 100, a detailed one about 500
+MAX_BRIEF = 400
+MAX_ANSWER = 2000
+
+EXPLAIN_RULES = (
+    "You explain code to the programmer who has it open. They can read code, so tell them what it is for "
+    "and what is easy to miss, not what each line does. Use only what the code shows. Say \"probably\" when "
+    "you infer something. Put identifiers in backticks."
+)
+
+EXPLAIN_BRIEFLY = (
+    "Explain `{name}` in 2 or 3 sentences, 60 words at most. Start with what it does and returns, then say what "
+    "the code that uses it needs that for. If the code plainly does not do what its name or comment "
+    "promises, end with what is wrong; most code is fine, and then say nothing about problems.\n"
+    "Plain text: no headings, lists or code blocks. Do not go through the steps or praise the code.\n\n"
+    "Example of the style: `parse_port` turns a string such as \"8080\" into a port number, or returns `None` if "
+    "it is not one. `load_config` relies on the `None` to fall back to the default port."
+)
+
+EXPLAIN_IN_DETAIL = (
+    "Explain `{name}` in detail, under these headings. Leave out a heading if you have nothing specific to say.\n"
+    "## What it does\nIts purpose and result.\n"
+    "## How it works\nThe idea behind it and the decisions that matter, not every line.\n"
+    "## Edge cases\nInputs with a surprising or wrong result, and what happens for them.\n"
+    "## How it fits in\nWho uses it and what they rely on.\n"
+    "Say each thing once. No introduction, no summary at the end, no general advice."
+)
+
+CHAT_RULES = (
+    "You answer a programmer's questions about the code they selected in Loom. It is shown below.\n\n"
+    "- The first sentence answers the question. Questions with \"is\", \"does\" or \"can\" get a yes or no first.\n"
+    "- Then add only what is needed to back that up, and stop. Most answers take 1 to 4 sentences.\n"
+    "- Use a list only for separate items, one short line each. Show code only if they ask for it.\n"
+    "- No headings, introductions, summaries or offers to help, unless they ask for a long explanation.\n"
+    "- Follow the actual code step by step before you answer, but give only the conclusion.\n"
+    "- Use only what is shown, but search all of it: the answer is usually there. Only if it is not, say what is missing. Say \"probably\" when you infer something.\n"
+    "- Call something a bug only if the code does not do what its name or comment promises. Say which line, and for which input.\n"
+    "- Put identifiers in backticks. If they are just chatting or joking, chat back.\n"
+)
+
+
 def build_contextual_prompt(node_id, node_label, node_type, node_code):
     """
     Code around a node, to help the AI explain it: up to 5 callers with their
@@ -1062,8 +1104,9 @@ async def node_source(req: NodeSourceRequest):
 @app.post("/get-details")
 async def get_details(req: DetailRequest):
     """
-    Explains a node with the AI model. Streams server-sent events: `content`
-    with the next piece of text, then `done`, or `error`.
+    Explains a node with the AI model, in a few sentences or in detail. Streams
+    server-sent events: `content` with the next piece of text, then `done`, or
+    `error`.
     """
     def generate():
         if not _is_ollama_alive():
@@ -1095,43 +1138,26 @@ async def get_details(req: DetailRequest):
             focus_code = node_code if node_code else ""
             caller_snippets, callee_signatures = build_contextual_prompt(req.node_id, req.label, req.node_type, focus_code)
 
-            prompt_parts = [
-                f"Analyze the {req.node_type} named '{req.label}'.",
-                f"\nTARGET CODE:\n```\n{focus_code}\n```" if focus_code else "",
-            ]
+            # The parts that stay the same for the next symbol come first, so
+            # Ollama can reuse them, and the code to explain comes last, or the
+            # model explains its callers instead
+            prompt_parts = [f"PROJECT DOCUMENTATION:{doc_context}" if doc_context else ""]
             if caller_snippets:
-                prompt_parts.append(f"\nCALLERS:")
-                for cs in caller_snippets:
-                    prompt_parts.append(f"\n{cs['label']}:\n```\n{cs['code']}\n```")
+                prompt_parts.append(f"CODE THAT USES `{req.label}`:")
+                prompt_parts += [f"{c['label']}:\n```\n{c['code']}\n```" for c in caller_snippets]
             if callee_signatures:
-                prompt_parts.append(f"\nCALLEES:")
-                for cs in callee_signatures:
-                    prompt_parts.append(f"\n{cs['label']}:\n```\n{cs['signature']}\n```")
-            if doc_context:
-                prompt_parts.append(f"\nDOCUMENTATION:{doc_context}")
-
-            prompt_parts.append(
-                "\nExplain this code as you would during a professional code review.\n\n"
-                "Prioritize:\n"
-                "1. What problem the code solves.\n"
-                "2. Why it is implemented this way.\n"
-                "3. The key design decisions.\n"
-                "4. Important assumptions or limitations.\n"
-                "5. How it fits into the surrounding system (using supporting context when relevant).\n\n"
-                "Avoid narrating the implementation line-by-line unless the user explicitly asks for an execution walkthrough.\n"
-                "Use backticks for all identifiers. Format response as clean Markdown."
-            )
-            prompt = "\n".join(p for p in prompt_parts if p)
+                prompt_parts.append(f"WHAT `{req.label}` CALLS:")
+                prompt_parts += [f"{c['label']}:\n```\n{c['signature']}\n```" for c in callee_signatures]
+            if focus_code:
+                prompt_parts.append(f"THE {req.node_type.upper()} TO EXPLAIN, `{req.label}`:\n```\n{focus_code}\n```")
+            prompt_parts.append((EXPLAIN_IN_DETAIL if req.detailed else EXPLAIN_BRIEFLY).format(name=req.label))
+            prompt = "\n\n".join(p for p in prompt_parts if p)
 
             payload = {
                 "model": MODEL,
                 "keep_alive": KEEP_ALIVE,
                 "messages": [
-                    {"role": "system", "content": (
-                        "You are a code analysis assistant. Explain code based ONLY on what is explicitly visible in the provided source. "
-                        "Never invent behavior not shown. Be concise and precise. "
-                        "Format your response as clean Markdown: use ## headers, backtick code spans for identifiers, and bullet points for lists."
-                    )},
+                    {"role": "system", "content": EXPLAIN_RULES},
                     {"role": "user", "content": prompt}
                 ],
                 "stream": True,
@@ -1139,7 +1165,7 @@ async def get_details(req: DetailRequest):
                     "temperature": 0.2,
                     "top_p": 0.5,
                     "num_ctx": NUM_CTX,
-                    "num_predict": -1
+                    "num_predict": MAX_ANSWER if req.detailed else MAX_BRIEF
                 }
             }
 
@@ -1180,71 +1206,6 @@ async def chat(req: ChatRequest):
             if not ctx.get('nodeId'):
                 yield f"data: {json.dumps({'error': 'Select a node in the graph to start chatting.'})}\n\n"
                 return
-
-            ANALYSIS_PRINCIPLES = (
-                "## Conversation Routing\n\n"
-                "Determine whether the user is requesting code analysis or general conversation.\n\n"
-                "Use Code Analysis Mode when the user is:\n"
-                "* asking what code does\n"
-                "* asking how code works\n"
-                "* asking about bugs, behavior, architecture, performance, security, design, dependencies, or implementation details\n"
-                "* referring to identifiers, functions, classes, files, variables, stack traces, logs, or source code\n\n"
-                "Use Conversation Mode when the user is:\n"
-                "* joking\n"
-                "* making casual conversation\n"
-                "* asking for opinions\n"
-                "* brainstorming ideas\n"
-                "* discussing projects informally\n"
-                "* speaking about the codebase in a non-technical way\n\n"
-                "In Conversation Mode:\n"
-                "* Respond naturally.\n"
-                "* Humor is allowed.\n"
-                "* Do not force structured analysis.\n"
-                "* Do not refuse obvious jokes.\n"
-                "* Be conversational while remaining truthful.\n\n"
-                "---\n\n"
-                "## Analysis Principles\n\n"
-                "When analyzing code:\n\n"
-                "### Evidence\n\n"
-                "Distinguish between:\n"
-                "* Observation: directly visible in the code or provided context.\n"
-                "* Inference: a conclusion supported by observations but not proven.\n"
-                "* Unknown: information that cannot be determined from the available evidence.\n\n"
-                "Do not present inferences as facts.\n"
-                "If evidence is insufficient, say so.\n"
-                "Do not invent implementation details, runtime behavior, architecture, developer intent, or historical decisions unless supported by evidence.\n\n"
-                "### Code Reasoning\n\n"
-                "Reason from the implementation.\n\n"
-                "When evaluating behavior:\n"
-                "1. Follow the actual control flow.\n"
-                "2. Track relevant variable state changes.\n"
-                "3. Reference the code responsible for the behavior.\n"
-                "4. Prefer concrete execution paths over summaries.\n\n"
-                "Do not assume handling for comments, strings, regex literals, template literals, frameworks, or libraries unless the implementation explicitly contains logic for them.\n\n"
-                "### Bug Analysis\n\n"
-                "A bug requires:\n"
-                "* Evidence from the implementation\n"
-                "* A plausible failure mechanism\n\n"
-                "Preferred:\n"
-                "* Reproduction input\n"
-                "* Expected behavior\n"
-                "* Actual behavior\n\n"
-                "If those are not available, classify the finding as:\n"
-                "* Concern\n"
-                "* Limitation\n"
-                "* Assumption\n"
-                "* Unknown\n\n"
-                "Not a bug.\n\n"
-                "### Response Style\n\n"
-                "* Speak naturally.\n"
-                "* Be concise.\n"
-                "* Avoid customer-support language.\n"
-                "* Use backticks for identifiers.\n"
-                "* Explain your reasoning when it matters.\n"
-                "* When giving examples, prefer examples that appear in the provided repository context. "
-                "If no repository example is available, either state that explicitly or omit the example.\n"
-                "* Sound like an experienced developer reviewing code, not a compliance document.\n"
-            )
 
             node_label = ctx.get('nodeLabel', 'Unknown')
             node_type  = ctx.get('nodeType', 'Unknown')
@@ -1337,9 +1298,7 @@ async def chat(req: ChatRequest):
                 neighbors_text += '\n'.join(f'- `{n}`' for n in nodes_list[:15])
 
             system_prompt = (
-                "You are a code intelligence assistant embedded in Loom.\n\n"
-                f"{ANALYSIS_PRINCIPLES}"
-                "---\n\n"
+                f"{CHAT_RULES}\n---\n\n"
                 f"# Selected {node_type.capitalize()}\n\n"
                 f"**Name:** `{node_label}`\n\n"
                 f"**File:** `{file_path}`\n"
@@ -1370,7 +1329,7 @@ async def chat(req: ChatRequest):
                     "temperature": 0.3,
                     "top_p": 0.6,
                     "num_ctx": NUM_CTX,
-                    "num_predict": -1
+                    "num_predict": MAX_ANSWER
                 }
             }
 

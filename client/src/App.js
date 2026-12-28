@@ -458,6 +458,7 @@ export default function App() {
   const [selected, setSelected] = useState(null);
   const abortRef = useRef(null); // stops the analysis of the previous node
   const [details, setDetails] = useState("");
+  const [canExpand, setCanExpand] = useState(false); // a short explanation is complete
 
   // Filters of the main graph
   const [hiddenLangs, setHiddenLangs] = useState(new Set());
@@ -1177,10 +1178,11 @@ export default function App() {
   };
 
   /**
-   * Selects a node and has the AI explain it, showing the text as it is written.
+   * Selects a node and has the AI explain it, showing the text as it is written:
+   * a few sentences, or everything worth knowing if `detailed`.
    * Files are only selected: they are too large for the model.
    */
-  const inspectNode = async (node) => {
+  const inspectNode = async (node, detailed = false) => {
     if (abortRef.current) {
       abortRef.current.abort();
     }
@@ -1188,6 +1190,7 @@ export default function App() {
     abortRef.current = controller;
 
     setSelected(node);
+    setCanExpand(false);
 
     if (node.type === "file") {
       setDetails("SYSTEM: FILE NODE SELECTED.\n\nPress Ctrl+1 to view source, or Ctrl+2 to ask the AI Assistant about this file.");
@@ -1210,7 +1213,7 @@ export default function App() {
             label: node.label,
             node_type: node.type,
             file_path: filePath,
-            code: node.code
+            detailed
           }),
           signal: controller.signal
         });
@@ -1252,6 +1255,7 @@ export default function App() {
                 accumulated += evt.content;
                 setDetails(accumulated);
               }
+              if (evt.done) setCanExpand(!detailed);
             } catch (_) {}
           }
         }
@@ -1752,6 +1756,14 @@ export default function App() {
                           >
                             {details}
                           </ReactMarkdown>
+                          {canExpand && isSymbol(selected) && (
+                            <button
+                              style={styles.btnTertiary}
+                              onClick={() => inspectNode(selected, true)}
+                            >
+                              More detail
+                            </button>
+                          )}
                         </div>
                       </div>
 

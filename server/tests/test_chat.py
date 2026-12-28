@@ -81,3 +81,21 @@ def test_model_is_loaded_while_a_workspace_is_open(ollama, tmp_path, monkeypatch
     assert unload["keep_alive"] == 0
     # Another size would make Ollama load the model again
     assert load["options"]["num_ctx"] == question["options"]["num_ctx"]
+
+
+def test_explanations_are_short_unless_asked(ollama, tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "CACHE_DIR", str(tmp_path / "cache"))
+    (tmp_path / "README.md").write_text("About this project")
+    (tmp_path / "a.py").write_text("def add(a, b): return a + b\n\ndef run(): return add(1, 2)\n")
+    asyncio.run(main.map_repo(str(tmp_path)))
+    main._model_queue.submit(int).result(timeout=5)
+    ollama.clear()
+
+    for detailed in (False, True):
+        request = main.DetailRequest(node_id="function:a.py:add", label="add", node_type="function",
+                                     file_path=str(tmp_path / "a.py"), detailed=detailed)
+        assert read(asyncio.run(main.get_details(request))) == [{"content": "It adds."}, {"done": True}]
+    brief, full = [r["messages"][1]["content"] for r in ollama]
+    assert "60 words at most" in brief and "in detail" in full
+    # What stays the same for the next symbol comes first, and the code last
+    assert brief.index("About this project") < brief.index("def run()") < brief.index("def add(a, b)")
