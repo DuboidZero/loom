@@ -99,7 +99,7 @@ def _save_cache(repo_path: str, fingerprint: str,
         print(f"Loom: Cache save failed: {e}")
 
 app = FastAPI()
-# Also in client/src/api.js and client/src-tauri/src/lib.rs. Not 8000: many dev
+# Also in client/src/api.js and client/src-tauri/src/backend.rs. Not 8000: many dev
 # servers use that, and so do leftover backends of Loom 5.1.1 and older.
 PORT = 17845
 # Only the Loom window may call this server. Browsers attach an Origin header
