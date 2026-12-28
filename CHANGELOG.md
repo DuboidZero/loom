@@ -15,6 +15,71 @@ This file is automatically updated by [Release Please](https://github.com/google
 
 The following entries were written manually before automated changelogs were introduced.
 
+## [5.3.0](https://github.com/DuboidZero/loom/compare/loom-v5.2.0...loom-v5.3.0) (2026-12-28)
+
+
+### Features
+
+* analyse a node only when asked, and act on answers in the chat ([2734611](https://github.com/DuboidZero/loom/commit/2734611e604448f0fb5f47d9e8ff7b49ef904130))
+* answer questions about whole files ([eff624e](https://github.com/DuboidZero/loom/commit/eff624e05b63a557c9e70acda9466b22e7dd8272))
+* base AI answers on the call graph, and never cut code silently ([7ea512b](https://github.com/DuboidZero/loom/commit/7ea512befb2ac485aec60edea52172f302be3f87))
+* clone on Windows computers without Git, with the newest one from its makers ([fa01a73](https://github.com/DuboidZero/loom/commit/fa01a7353f70c96b0da75666fd6d7ecddb5b7d12))
+* copy AI answers, answer again, and switch between a short and a detailed one ([eff624e](https://github.com/DuboidZero/loom/commit/eff624e05b63a557c9e70acda9466b22e7dd8272))
+* faster scans, a smooth graph for large repositories, and direct AI answers ([eff624e](https://github.com/DuboidZero/loom/commit/eff624e05b63a557c9e70acda9466b22e7dd8272))
+* faster scans, a smooth graph for large repositories, and direct AI answers (5.3.0) ([af719f2](https://github.com/DuboidZero/loom/commit/af719f296636442b0b0488ab572dcd9631010f9c))
+* leave out files that Git ignores, and minified code ([391847d](https://github.com/DuboidZero/loom/commit/391847dc7c4b70c472c42113b4c02030f3dd1d35))
+* offer to start Ollama in the side panel too ([9f50d56](https://github.com/DuboidZero/loom/commit/9f50d56ca7bcfa5c91de20af33576297aaff08f8))
+* save AI explanations, so each is only written once ([02e0dc7](https://github.com/DuboidZero/loom/commit/02e0dc7a5043932b75647778725165e86dadda26))
+* say how many lines were left out when code is too long for the AI model ([eff624e](https://github.com/DuboidZero/loom/commit/eff624e05b63a557c9e70acda9466b22e7dd8272))
+* short, direct AI answers, with more detail on request ([6fae80c](https://github.com/DuboidZero/loom/commit/6fae80ce2112b48a9c26407835b3f4f01d5a7e03))
+* show in the menu bar when an update is ready, and turn updates off in the settings ([a2269ff](https://github.com/DuboidZero/loom/commit/a2269ff0e0e8eff68f67b0bca7d11d5399b6b4ed))
+* show the order of calls above AI answers about a flow, with a click to open each function ([eff624e](https://github.com/DuboidZero/loom/commit/eff624e05b63a557c9e70acda9466b22e7dd8272))
+* update automatically, by installing new versions when Loom closes ([a2269ff](https://github.com/DuboidZero/loom/commit/a2269ff0e0e8eff68f67b0bca7d11d5399b6b4ed))
+
+
+### Bug Fixes
+
+* answer about the selected code, and give more detail when asked ([505a44f](https://github.com/DuboidZero/loom/commit/505a44fa16993d3ec504ec9b5f0ce4a17bb34e21))
+* close the backend without delay on Windows when Ollama is off ([2e4d1bd](https://github.com/DuboidZero/loom/commit/2e4d1bdf511ea1121999917e6d042abadde46083))
+* do not install Git for the whole computer when Loom starts ([fa01a73](https://github.com/DuboidZero/loom/commit/fa01a7353f70c96b0da75666fd6d7ecddb5b7d12))
+* explain what code is for, instead of retelling it ([a67e042](https://github.com/DuboidZero/loom/commit/a67e04278ced25dd7dbf8d60b31af1db2c5c0908))
+* find an Ollama that was installed while Loom was running ([4a5ff3b](https://github.com/DuboidZero/loom/commit/4a5ff3bec827019ae9c76c4aa352d9a3ef8cd4ad))
+* install Ollama also when Loom was started from PowerShell 7 ([e22f55f](https://github.com/DuboidZero/loom/commit/e22f55f1c0a4611241cc81cc4f82a962eea3f5d8))
+* install Ollama on Windows without waiting forever, and show how far it is ([c35d183](https://github.com/DuboidZero/loom/commit/c35d183a95c7e6b20cebd13b6cea6a7ce12a576e))
+* let the AI read code of up to about 50,000 characters ([386d80c](https://github.com/DuboidZero/loom/commit/386d80ce94aad7449f3298f3a6f2aa86e7a8b4f6))
+* let Windows users skip the AI setup, instead of closing Loom ([c35d183](https://github.com/DuboidZero/loom/commit/c35d183a95c7e6b20cebd13b6cea6a7ce12a576e))
+* list the calls of a function in the order they are made, instead of by name ([eff624e](https://github.com/DuboidZero/loom/commit/eff624e05b63a557c9e70acda9466b22e7dd8272))
+* reopening a very large repository no longer sends more calls than the window can hold ([eff624e](https://github.com/DuboidZero/loom/commit/eff624e05b63a557c9e70acda9466b22e7dd8272))
+* say so when GitHub refuses the Git download for too many requests ([d3fd5ee](https://github.com/DuboidZero/loom/commit/d3fd5eeb9c06c2419c4276358c688063b9e4ff8d))
+* say why Git could not be downloaded ([b38c80f](https://github.com/DuboidZero/loom/commit/b38c80f60a12e01da4b65d8de37fcfd6aeabc275))
+* start on computers without Git ([ecc614a](https://github.com/DuboidZero/loom/commit/ecc614a3ae460dcb311484c0fedfe4a37fd6f608))
+* stop the AI from working on nodes that were only clicked past ([eff624e](https://github.com/DuboidZero/loom/commit/eff624e05b63a557c9e70acda9466b22e7dd8272))
+* stop the backend on Windows when Loom is closed early or crashes ([4a5ff3b](https://github.com/DuboidZero/loom/commit/4a5ff3bec827019ae9c76c4aa352d9a3ef8cd4ad))
+* try again when the connection fails while fetching Git ([0c59710](https://github.com/DuboidZero/loom/commit/0c59710739f4aaeaf3b93c81f87454d0c9b55bc6))
+* wait until the backend has stopped before Loom opens again ([a2269ff](https://github.com/DuboidZero/loom/commit/a2269ff0e0e8eff68f67b0bca7d11d5399b6b4ed))
+
+
+### Performance
+
+* do not move the camera over an empty graph ([0803099](https://github.com/DuboidZero/loom/commit/0803099e74c7f4270bfb88401af04a4747421ab5))
+* draw large graphs in two calls instead of thousands ([e1eb76f](https://github.com/DuboidZero/loom/commit/e1eb76fb76885825f43cfd372ae7a7e06c4f57d5))
+* draw nothing while the graph is still empty ([28d7804](https://github.com/DuboidZero/loom/commit/28d78046a9d5cd578ae0d58be01e8b37fbd30e18))
+* keep the AI model loaded while a workspace is open ([a1baf62](https://github.com/DuboidZero/loom/commit/a1baf624a97b04376c0605441d02cf79f1306909))
+* link calls three times as fast in large repositories ([591aa46](https://github.com/DuboidZero/loom/commit/591aa46c83e091c2b94d9e831e7d7a642abdab57))
+* parse the largest files first ([f08f055](https://github.com/DuboidZero/loom/commit/f08f0550b8ae22ecd21433d711fa21e9eb938387))
+* render only the sidebar rows a selection concerns ([7ac7332](https://github.com/DuboidZero/loom/commit/7ac733272ce9c7cb590c667737223bdcba9f98f7))
+* send scans without checking every value ([23a5e3e](https://github.com/DuboidZero/loom/commit/23a5e3eca771dce4283d81ab3faadc0e57de945f))
+* send the window only the data it uses ([67ad4a9](https://github.com/DuboidZero/loom/commit/67ad4a966096c23905e17af17f49bbe282b4265e))
+* show the first AI answer without waiting for an analysis nobody asked for ([eff624e](https://github.com/DuboidZero/loom/commit/eff624e05b63a557c9e70acda9466b22e7dd8272))
+* start workers only when they pay off ([b7c2166](https://github.com/DuboidZero/loom/commit/b7c2166292baa33956e5e2994d7f92b88985abbc))
+* stop rendering the sidebar and main graph on every key ([fa27e3d](https://github.com/DuboidZero/loom/commit/fa27e3dcff559514f5b9d56942cb524ac2429657))
+* write the graph cache after answering ([88d6440](https://github.com/DuboidZero/loom/commit/88d64403d17633d8162e12212c45548e1284abb4))
+
+
+### Documentation
+
+* install instructions that fit every version ([d96a54a](https://github.com/DuboidZero/loom/commit/d96a54afa3967e4bf2ae1662d04f3121336e67e3))
+
 ## [5.2.0](https://github.com/DuboidZero/loom/compare/loom-v5.1.1...loom-v5.2.0) (2026-12-27)
 
 
