@@ -31,11 +31,26 @@ EXPLAIN_BRIEFLY = (
 EXPLAIN_IN_DETAIL = (
     "Explain `{name}` in detail, under these headings. Leave out a heading if you have nothing specific to say.\n"
     "## What it does\nIts purpose and result.\n"
-    "## How it works\nThe idea behind it and the decisions that matter, not every line.\n"
+    "## How it works\nThe idea behind it and the rules that decide the result. Do not mention local variables or go through the steps.\n"
     "## Edge cases\nInputs with a surprising or wrong result, and what happens for them.\n"
     "## How it fits in\nWho uses it and what they rely on.\n"
     "Say each thing once. No introduction, no summary at the end, no general advice."
 )
+
+# Repeated right before the question. After a lot of code, a small model has
+# forgotten the rules at the start.
+REMIND_EXPLAIN = (
+    "Now explain `{name}` in 3 to 5 sentences of plain text, 90 words at most: what it is for and what comes out, "
+    "the rule that decides the result, and what it does when that is unclear or nothing fits. The descriptions in "
+    "the comments matter more than the steps. Do not mention local variables and do not retell the code from top to "
+    "bottom. No list, no headings, no closing summary."
+)
+REMIND_ANSWER = (
+    "Now answer the question in the first sentence, and add at most three more. No introduction, no headings, "
+    "no closing summary."
+)
+_ASKS_TO_EXPLAIN = re.compile(r"^\W*(please |can you |could you )?(explain|describe|summari[sz]e|what does .*\bdo\b|what is (this|it))", re.I)
+_ASKS_FOR_MORE = re.compile(r"detail|step.by.step|in depth|line.by.line|thorough|\blong|walk me through|list\b|\ball\b|every", re.I)
 
 CHAT_RULES = (
     "You answer a programmer's questions about the code they selected in Loom. It is shown below.\n\n"
@@ -64,6 +79,15 @@ class Graph:
 def path_of(node_id: str) -> str:
     """The file a node is in. IDs are `type:path:name`."""
     return node_id.split(":", 2)[1] if ":" in node_id else ""
+
+
+_TEST_PATH = re.compile(
+    r"(^|/)(tests?|__tests__|specs?)/|(^|/)(test_[^/]*|conftest\.py)$|[._-](test|spec)s?\.\w+$", re.I)
+
+
+def is_test(node_id: str) -> bool:
+    """Tests use everything, but do not show what it is for."""
+    return bool(_TEST_PATH.search(path_of(node_id)))
 
 
 def _name(node: dict) -> str:
@@ -175,13 +199,15 @@ def _way_in(graph: Graph, node_id: str) -> tuple:
             if caller not in came_from and len(came_from) < 500:
                 came_from[caller] = current
                 queue.append(caller)
+    entries.sort(key=is_test)
     # Without an entry point, everything that leads here is one big cycle
     step = entries[0] if entries else queue[-1]
     path = []
     while step:
         path.append(step)
         step = came_from[step]
-    return path, entries[1:]
+    others = [e for e in entries[1:] if not is_test(e)]
+    return path, others
 
 
 def call_chain(graph: Graph, node_id: str) -> tuple:
@@ -218,7 +244,7 @@ def call_chain(graph: Graph, node_id: str) -> tuple:
     return rows, [{"id": o, "label": _name(graph.nodes[o]), "file": path_of(o)} for o in others[:8]]
 
 
-def _chain_text(rows: list, others: list) -> str:
+def _chain_text(rows: list, others: list, way: list) -> str:
     out = ["# Call order around it", "",
            "From the call graph. A function calls the ones indented below it, from top to bottom. The first line is "
            "where it starts. A repeated call is only listed the first time, and calls that Loom could not resolve are "
@@ -229,6 +255,9 @@ def _chain_text(rows: list, others: list) -> str:
         out.append(f"{'  ' * row['depth']}- `{row['label']}` ({row['file']}){mark}")
     if others:
         out.append("\nIt can also be reached from: " + ", ".join(f"`{o['label']}` ({o['file']})" for o in others))
+    if len(way) > 1:
+        names = " -> ".join(f"`{name}`" for name in way)
+        out.append(f"\nThe way to `{way[-1]}` is {names}. The entry point is `{way[0]}`, not the direct caller.")
     return "\n".join(out)
 
 
@@ -244,8 +273,9 @@ def _code_note(left_out: int, total: int) -> str:
 
 
 def _callers(graph: Graph, node_id: str, most: int) -> list:
-    """Callers in the same file first, then the ones that call the most."""
+    """The ones in the same file first, then the ones that call the most. Tests only if nothing else calls it."""
     callers = [c for c in graph.callers.get(node_id, ()) if c in graph.nodes and c != node_id]
+    callers = [c for c in callers if not is_test(c)] or callers
     callers.sort(key=lambda c: (path_of(c) != path_of(node_id), -len(graph.calls.get(c, ()))))
     return callers[:most]
 
@@ -276,6 +306,21 @@ def _named_blocks(graph: Graph, node_id: str, question: str) -> list:
             for n in named[:3]]
 
 
+def file_intro(graph: Graph, node_id: str) -> str:
+    """
+    What the comment at the top of a node's file says, if it has one. It often
+    gives the reasons that the code itself does not.
+    """
+    source = graph.nodes.get(f"file:{path_of(node_id)}", {}).get("code", "").lstrip()[:3000]
+    source = re.sub(r"^#!.*\n", "", source).lstrip()
+    found = (re.match(r"[rRuU]?(\"\"\"|''')(.*?)\1", source, re.S) or re.match(r"(/\*)(.*?)\*/", source, re.S))
+    text = found.group(2) if found else re.match(r"(?:[ \t]*(?:#|//|--).*\n?)*", source).group()
+    text = re.sub(r"^[ \t]*(//[/!]?|#+|--+|\*+)[ \t]?", "", text, flags=re.M).strip()
+    if re.search(r"copyright|licen[sc]e|spdx|eslint|generated", text, re.I):
+        return ""
+    return text[:700]
+
+
 def _fitting(blocks: list, room: int) -> list:
     """The first blocks that fit into `room` characters."""
     out = []
@@ -299,7 +344,8 @@ def explain_prompt(graph: Graph, node: dict, detailed: bool, docs: str, budget: 
     """
     name = node["label"]
     task = (EXPLAIN_IN_DETAIL if detailed else EXPLAIN_BRIEFLY).format(name=name)
-    room = budget - len(EXPLAIN_RULES) - len(task) - 300
+    intro = file_intro(graph, node["id"])
+    room = budget - len(EXPLAIN_RULES) - len(task) - len(intro) - 300
     source = node.get("code", "")
     code, left_out = shorten(source, room, "", graph.members(node["id"]), node.get("line", 1))
     room -= len(code)
@@ -315,6 +361,8 @@ def explain_prompt(graph: Graph, node: dict, detailed: bool, docs: str, budget: 
         parts += [f"CODE THAT USES `{name}`:", *callers]
     if callees:
         parts += [f"WHAT `{name}` CALLS:", *callees]
+    if intro:
+        parts.append(f"WHAT ITS FILE SAYS ABOUT ITSELF:\n{intro}")
     if code:
         parts.append(_block(f"THE {node['type'].upper()} TO EXPLAIN, `{name}`:", code))
     parts += [_code_note(left_out, source.count("\n") + 1), task]
@@ -342,20 +390,21 @@ def chat_prompt(graph: Graph, context: dict, history: list, budget: int) -> tupl
 
     head = (f"{CHAT_RULES}\n---\n\n# The selected {context.get('nodeType', 'code')}\n\n"
             f"`{context.get('nodeLabel', 'unknown')}` in `{path}`")
+    intro = file_intro(graph, node_id)
     chain, others = call_chain(graph, node_id)
     asks_for_flow = bool(FLOW_QUESTION.search(question))
+    way = [_name(graph.nodes[i]) for i in _way_in(graph, node_id)[0]] if chain else []
     if asks_for_flow and chain:
-        about = _chain_text(chain, others)
-    elif chain and not chain[0]["selected"]:
-        way = [r for r in chain if r["id"] in set(_way_in(graph, node_id)[0])]
-        about = "# How it is reached\n\n" + " -> ".join(f"`{r['label']}`" for r in way)
+        about = _chain_text(chain, others, way)
+    elif len(way) > 1:
+        about = "# How it is reached\n\n" + " -> ".join(f"`{name}`" for name in way)
     else:
         about = ""
     if isinstance(context.get("neighbors"), dict):  # sent while a call graph is open
         shown = context["neighbors"].get("nodes", [])[:15]
         about += "\n\n# Shown in the open call graph\n\n" + ", ".join(f"`{n}`" for n in shown)
 
-    room = budget - len(head) - len(about) - len(question) - 500
+    room = budget - len(head) - len(about) - len(question) - len(intro) - 1100
     named = _fitting(_named_blocks(graph, node_id, question), room // 2)
     room -= _total(named)
     source = node.get("code") or context.get("code") or ""
@@ -380,5 +429,17 @@ def chat_prompt(graph: Graph, context: dict, history: list, budget: int) -> tupl
     if named:
         # Last, next to the question: small models miss a detail in long code
         parts += ["# Named in the question", *named]
+    about_file = f"# What the file says about itself\n\n{intro}" if intro else ""
+    if asks_for_flow:
+        # The answer is in the call order, so that stays closest to the question
+        parts.insert(parts.index(about), about_file)
+    else:
+        parts.append(about_file)
+        more = _ASKS_FOR_MORE.search(question)
+        if _ASKS_TO_EXPLAIN.search(question):
+            reminder = EXPLAIN_IN_DETAIL if more else REMIND_EXPLAIN
+            parts.append("---\n\n" + reminder.format(name=context.get("nodeLabel", "it")))
+        elif not more:
+            parts.append("---\n\n" + REMIND_ANSWER)
     system = {"role": "system", "content": "\n\n".join(p.strip("\n") for p in parts if p)}
     return [system, *earlier, *history[-1:]], {"chain": chain if asks_for_flow else [], "left_out": left_out}
