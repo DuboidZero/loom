@@ -112,7 +112,8 @@ jobs:
         if: inputs.upload_url != ''
         id: find_appimage
         run: |
-          FILE=$(find client/src-tauri/target/release/bundle/appimage -name "*.AppImage" | head -1)
+          # Not in the folders below it: Tauri keeps its own tools there, which are AppImages too
+          FILE=$(find client/src-tauri/target/release/bundle/appimage -maxdepth 1 -name "Loom_*.AppImage" | head -1)
           echo "path=$FILE" >> "$GITHUB_OUTPUT"
           echo "name=$(basename $FILE)" >> "$GITHUB_OUTPUT"
 
