@@ -33,6 +33,7 @@ jobs:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created }}
     uses: ./.github/workflows/build-linux.yml
+    secrets: inherit  # the key that signs updates
     with:
       tag_name: ${{ needs.release-please.outputs.tag_name }}
       upload_url: ${{ needs.release-please.outputs.upload_url }}
@@ -43,8 +44,32 @@ jobs:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created }}
     uses: ./.github/workflows/build-windows.yml
+    secrets: inherit  # the key that signs updates
     with:
       tag_name: ${{ needs.release-please.outputs.tag_name }}
       upload_url: ${{ needs.release-please.outputs.upload_url }}
     permissions:
       contents: write
+
+  # Tells installed copies of Loom about the new version. Runs last, so they
+  # never hear of one whose installers are not there yet.
+  announce-update:
+    needs: [release-please, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: signatures-*
+          path: signatures
+
+      - name: Publish latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          node client/scripts/update-info.js "$TAG" signatures latest.json
+          gh release upload "$TAG" latest.json --clobber

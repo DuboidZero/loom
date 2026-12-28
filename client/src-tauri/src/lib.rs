@@ -7,7 +7,9 @@ use tauri::{Manager, RunEvent};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+mod updates;
 
 /// The port the backend listens on. It is set in server/main.py.
 const BACKEND_PORT: u16 = 17845;
@@ -81,6 +83,34 @@ fn stop_ollama(child: CommandChild) {
     }
 }
 
+/// Waits until the backend is gone, at most a few seconds. The next Loom needs
+/// its port, and an installer has to replace its file.
+fn wait_for_backend_exit() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let address = ([127, 0, 0, 1], BACKEND_PORT).into();
+    while Instant::now() < deadline
+        && TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Stops what Loom started: the backend, and Ollama if it was not running
+/// before. Does nothing the second time.
+fn stop_everything(app: &tauri::AppHandle) {
+    let backend = app.try_state::<SidecarState>().and_then(|state| state.0.lock().ok()?.take());
+    if let Some(child) = backend {
+        if !stop_backend(child.pid()) {
+            let _ = child.kill();
+        }
+        wait_for_backend_exit();
+    }
+    let ollama = app.try_state::<OllamaState>().and_then(|state| state.0.lock().ok()?.take());
+    if let Some(child) = ollama {
+        stop_ollama(child);
+    }
+}
+
 /// Opens the window, and returns once it is closed.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -88,9 +118,17 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())  // saves exports
-        .invoke_handler(tauri::generate_handler![run_ollama_serve])
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            run_ollama_serve,
+            updates::check_update,
+            updates::download_update,
+            updates::discard_update,
+            updates::install_update
+        ])
         .setup(|app| {
             app.manage(OllamaState(Mutex::new(None)));
+            app.manage(updates::UpdateState::default());
 
             // During development, server/main.py runs on its own (see dev.fish)
             if !tauri::is_dev() {
@@ -104,22 +142,8 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app_handle, event| match event {
             RunEvent::Exit => {
-                if let Some(state) = app_handle.try_state::<SidecarState>() {
-                    if let Ok(mut lock) = state.0.lock() {
-                        if let Some(child) = lock.take() {
-                            if !stop_backend(child.pid()) {
-                                let _ = child.kill();
-                            }
-                        }
-                    }
-                }
-                if let Some(state) = app_handle.try_state::<OllamaState>() {
-                    if let Ok(mut lock) = state.0.lock() {
-                        if let Some(child) = lock.take() {
-                            stop_ollama(child);
-                        }
-                    }
-                }
+                stop_everything(app_handle);
+                updates::install_on_exit(app_handle);
             }
             _ => {}
         });

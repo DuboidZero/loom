@@ -8,6 +8,11 @@ on:
     branches: [ main ]
   # Manual trigger (useful for debugging builds)
   workflow_dispatch:
+    inputs:
+      signed:
+        description: "Also sign the installers, to check the signing key"
+        type: boolean
+        default: false
   # Called by release-please.yml when a GitHub Release is created
   workflow_call:
     inputs:
@@ -63,7 +68,27 @@ jobs:
 
       - name: Build App
         working-directory: client
-        run: npm run build:windows
+        shell: bash
+        env:
+          # Only releases are signed, so pull requests never see the key
+          SIGN: ${{ inputs.upload_url != '' || inputs.signed == true }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ (inputs.upload_url != '' || inputs.signed == true) && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (inputs.upload_url != '' || inputs.signed == true) && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          if [ "$SIGN" = true ]; then
+            npm run build:windows -- --config src-tauri/release.conf.json
+          else
+            npm run build:windows
+          fi
+
+      # Installed copies of Loom check these. See client/scripts/update-info.js
+      - name: Keep the signatures
+        if: inputs.upload_url != '' || inputs.signed == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: signatures-windows
+          path: client/src-tauri/target/release/bundle/*/*.sig
+          if-no-files-found: error
 
       # ── Regular CI: upload as workflow artifact ──────────────────────────
       - name: Upload CI Artifacts

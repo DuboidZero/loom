@@ -1605,6 +1605,11 @@ canvas {
   border-color: var(--text-tertiary);
 }
 
+/* A new version, in the menu bar */
+.top-menubar__update {
+  color: var(--accent-primary);
+}
+
 /* Below an AI answer: copy, answer again, more detail */
 .chat-actions {
   display: flex;

@@ -11,6 +11,7 @@ import { HIDDEN_BY_DEFAULT, isCallable, isSymbol, nodeColorOf, syntaxOf } from "
 import OllamaInstaller, { checkOllamaInstalled } from './OllamaInstaller';
 import OllamaNotice from './OllamaNotice';
 import GitInstaller from './GitInstaller';
+import { UpdateButton, UpdateSettings, useUpdates } from './Updates';
 import WelcomeScreen, { saveRecentWorkspace } from './WelcomeScreen';
 import Label from './Label';
 import LargeGraph from './LargeGraph';
@@ -46,6 +47,7 @@ function escapeXml(text) {
 
 /** The menu bar along the top, with the dialog for cloning from GitHub. */
 function TopMenuBar({
+  updates,
   hasWorkspace, workspaceName,
   onOpenFolder, onOpenGithub, onCloseWorkspace,
   view, callPerspective, setCallPerspective,
@@ -196,6 +198,8 @@ function TopMenuBar({
             Scanning...
           </span>
         )}
+
+        <UpdateButton updates={updates} />
 
         <div className="top-menubar__item">
           <button
@@ -407,6 +411,7 @@ export default function App() {
   const [gitReady, setGitReady] = useState(false);
   const [ollamaReady, setOllamaReady] = useState(false);
 
+  const updates = useUpdates();
   const [view, setView] = useState("map");
   const [dialog, setDialog] = useState(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -1473,6 +1478,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <TopMenuBar
+        updates={updates}
         hasWorkspace={hasWorkspace}
         workspaceName={workspaceName}
         onOpenFolder={handleOpenFolder}
@@ -1618,6 +1624,8 @@ export default function App() {
                       />
                     </div>
                   </div>
+
+                  <UpdateSettings updates={updates} styles={styles} />
 
                   <div style={styles.formGroup}>
                     <label style={styles.label}>GRAPH CACHE</label>

@@ -240,6 +240,17 @@ npm run build:windows
 
 ---
 
+### Updates
+
+Loom looks for a new version when it starts, downloads it in the background, and installs it when you close Loom. You can turn this off under **Settings > Configuration > Updates**.
+
+- The `.msi` and `.deb` need your permission to install, so Loom shows a button in the menu bar instead.
+- To look for a version, Loom contacts GitHub, which sees your IP address, as with any download. Your code is never sent.
+- Every update is signed, and Loom refuses files that are not.
+- Versions up to 5.2.0 cannot update themselves. Download a newer one once.
+
+---
+
 ## How It Works
 
 ### 1 · Open a Repository
