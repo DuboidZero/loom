@@ -9,6 +9,7 @@ import { applyFilters, DEFAULT_FILTER_STATE } from "./filters";
 import { createLayout, layoutCallGraph, uniqueNodes } from "./graphData";
 import { HIDDEN_BY_DEFAULT, isCallable, isSymbol, nodeColorOf, syntaxOf } from "./nodeTypes";
 import OllamaInstaller, { checkOllamaInstalled } from './OllamaInstaller';
+import OllamaNotice from './OllamaNotice';
 import GitInstaller from './GitInstaller';
 import WelcomeScreen, { saveRecentWorkspace } from './WelcomeScreen';
 import Label from './Label';
@@ -20,6 +21,7 @@ import BottomDock, { leftOutNote } from './BottomDock';
 
 const LAST_WORKSPACE_KEY = 'loom_last_workspace';
 const OLLAMA_OFFLINE = 'Ollama is not running'; // how the backend says so
+const MODEL_MISSING = /model .*not found/i;      // and how Ollama does
 const NOTHING_SKIPPED = { count: 0, paths: [] };
 const CALL_PANEL_WIDTH = 'min(400px, 50%)';
 
@@ -460,6 +462,7 @@ export default function App() {
   const abortRef = useRef(null); // stops the analysis of the previous node
   const [details, setDetails] = useState("");
   const [leftOut, setLeftOut] = useState(0); // lines the explanation could not take into account
+  const [analysisFailed, setAnalysisFailed] = useState(false); // because of Ollama, see ollamaNotice
   const [canAnalyse, setCanAnalyse] = useState(false); // nothing is saved for this node yet
 
   // Filters of the main graph
@@ -676,7 +679,7 @@ export default function App() {
           status: await whyOllamaIsOffline(),
           pending: { messages, context, options: { detailed, other, previous } },
         });
-      } else if (/model .*not found/i.test(e.message)) {
+      } else if (MODEL_MISSING.test(e.message)) {
         setOllamaNotice({ status: 'no-model', pending: null });
       } else {
         showAnswer(`${answer}${answer && '\n\n'}**Error:** ${e.message}`);
@@ -732,8 +735,8 @@ export default function App() {
     return () => { closed = true; };
   }, [dockOpen, dockTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  /** Starts Ollama from the chat, then answers the question that needed it. */
-  const startOllamaFromChat = async () => {
+  /** Starts Ollama from the chat or the side panel, then does what needed it. */
+  const startOllamaAndAnswer = async () => {
     const pending = ollamaNotice?.pending;
     setOllamaNotice({ status: 'starting', pending });
     try {
@@ -750,9 +753,13 @@ export default function App() {
     }
     if (pending) await requestAnswer(pending.messages, pending.context, pending.options);
     else setOllamaNotice({ status: 'ready', pending: null });
-    // The side panel gave up on its analysis for the same reason
-    if (selected && details.includes('OLLAMA_OFFLINE')) analyse(selected);
+    retryAnalysis();
   };
+
+  // Stable, so it goes by what is selected once Ollama runs
+  const retryAnalysis = useStable(() => {
+    if (analysisFailed && selected) analyse(selected);
+  });
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -1199,6 +1206,7 @@ export default function App() {
     abortRef.current = controller;
 
     setCanAnalyse(false);
+    setAnalysisFailed(false);
     setLeftOut(0);
     setDetails(savedOnly ? '' : "SCANNING...\n");
     if (!node) return;
@@ -1255,10 +1263,16 @@ export default function App() {
             try {
               const evt = JSON.parse(line.slice(6));
               if (evt.error) {
-                setDetails(evt.error.includes(OLLAMA_OFFLINE)
-                  ? "SYSTEM ERROR: OLLAMA_OFFLINE\n\nPlease ensure Ollama is running on your system."
-                  : "SCAN FAILED: " + evt.error
-                );
+                const status = evt.error.includes(OLLAMA_OFFLINE) ? await whyOllamaIsOffline()
+                  : MODEL_MISSING.test(evt.error) ? 'no-model' : null;
+                if (controller.signal.aborted) return;
+                if (status) {
+                  setDetails('');
+                  setOllamaNotice(prev => prev?.status === 'starting' ? prev : { status, pending: prev?.pending ?? null });
+                  setAnalysisFailed(true);
+                } else {
+                  setDetails("SCAN FAILED: " + evt.error);
+                }
                 return;
               }
               if (evt.left_out) setLeftOut(evt.left_out);
@@ -1779,7 +1793,14 @@ export default function App() {
                             {details}
                           </ReactMarkdown>
                           {leftOut > 0 && isSymbol(selected) && <div className="left-out-note">{leftOutNote(leftOut)}</div>}
-                          {canAnalyse && (
+                          {analysisFailed && ollamaNotice && (
+                            <OllamaNotice
+                              status={ollamaNotice.status}
+                              onStart={startOllamaAndAnswer}
+                              onDismiss={() => setOllamaNotice(null)}
+                            />
+                          )}
+                          {(canAnalyse || (analysisFailed && !ollamaNotice)) && (
                             <button style={styles.btnTertiary} onClick={() => analyse(selected)}>
                               Explain this
                             </button>
@@ -2182,7 +2203,7 @@ export default function App() {
           onRegenerate={regenerateAnswer}
           onToggleDetail={toggleAnswerDetail}
           ollamaNotice={ollamaNotice}
-          onStartOllama={startOllamaFromChat}
+          onStartOllama={startOllamaAndAnswer}
           onDismissOllamaNotice={() => setOllamaNotice(null)}
           chatContextNode={chatContextNode}
           setChatContextNode={setChatContextNode}
