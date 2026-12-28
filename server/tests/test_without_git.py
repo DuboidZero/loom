@@ -116,8 +116,7 @@ def windows(tmp_path, monkeypatch):
     monkeypatch.setattr(gitsetup, "_found", False)
     monkeypatch.setattr(gitsetup, "_installed_git", lambda: None)
     monkeypatch.setattr(gitsetup, "use_git", use)
-    monkeypatch.setattr(gitsetup, "requests", SimpleNamespace(
-        get=get, RequestException=gitsetup.requests.RequestException, ConnectionError=gitsetup.requests.ConnectionError))
+    monkeypatch.setattr(gitsetup, "_connection", lambda: SimpleNamespace(get=get))
     return state
 
 

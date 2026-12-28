@@ -16,6 +16,8 @@ import time
 import zipfile
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util import Retry
 
 # Importing GitPython fails without Git, unless it is told to stay quiet
 os.environ.setdefault("GIT_PYTHON_REFRESH", "quiet")
@@ -84,10 +86,17 @@ def needs_download() -> bool:
     return own is not None and in_use == own and time.time() - os.path.getmtime(own) > MAX_AGE
 
 
-def _newest_mingit() -> tuple:
+def _connection() -> requests.Session:
+    """Tries again when a connection fails, as it does on a bad network or a very busy computer."""
+    session = requests.Session()
+    session.mount("https://", HTTPAdapter(max_retries=Retry(total=3, backoff_factor=1, respect_retry_after_header=False)))
+    return session
+
+
+def _newest_mingit(connection: requests.Session) -> tuple:
     """(file name, address, SHA-256) of the newest MinGit for this processor."""
     kind = "arm64" if platform.machine().upper() == "ARM64" else "64-bit"
-    release = requests.get(NEWEST, timeout=20)
+    release = connection.get(NEWEST, timeout=20)
     if release.status_code in (403, 429):  # 60 requests per hour, shared by everyone behind one address
         raise GitDownloadError("GitHub gets too many requests from your network right now. "
                                "Try again in an hour, or install Git from git-scm.com.")
@@ -119,7 +128,8 @@ def fetch_git():
     percent. Raises GitDownloadError; a Git that was there before keeps working.
     """
     try:
-        name, address, digest = _newest_mingit()
+        connection = _connection()
+        name, address, digest = _newest_mingit(connection)
         os.makedirs(OWN_GIT, exist_ok=True)
         target = os.path.join(OWN_GIT, name.removesuffix(".zip"))
         # In the same folder, so that the finished one can be moved into place
@@ -127,7 +137,7 @@ def fetch_git():
                 dir=OWN_GIT, prefix="tmp-", ignore_cleanup_errors=True) as work:
             archive = os.path.join(work, name)
             checksum, received = hashlib.sha256(), 0
-            with requests.get(address, stream=True, timeout=30) as download, open(archive, "wb") as file:
+            with connection.get(address, stream=True, timeout=30) as download, open(archive, "wb") as file:
                 download.raise_for_status()
                 total = int(download.headers.get("content-length") or 0)
                 for chunk in download.iter_content(1 << 20):
