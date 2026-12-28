@@ -262,6 +262,8 @@ export default function OllamaInstaller({ onReady }) {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# Started from PowerShell 7, Loom inherits a path to modules that this older one cannot load
+$env:PSModulePath = "$PSHOME\\Modules"
 function Say($text) { Write-Output $text; [Console]::Out.Flush() }
 function Test-Server {
   try { Invoke-WebRequest http://127.0.0.1:11434 -UseBasicParsing -TimeoutSec 2 | Out-Null; $true } catch { $false }
