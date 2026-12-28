@@ -35,7 +35,21 @@ def test_export_of_a_file_holds_what_is_in_it(tmp_path, monkeypatch):
     assert {n["name"] for n in export()["nodes"]} == {"one", "two", "three"}
 
 
-def test_scan_returns_the_graph_without_source(tmp_path, monkeypatch):
-    graph = json.loads(scan(tmp_path, monkeypatch, a_py="def one():\n    pass\n").body)
-    assert [n["id"] for n in graph["nodes"]] == ["repo-root", "file:a.py", "function:a.py:one"]
-    assert not any("code" in n for n in graph["nodes"])
+def test_scan_returns_only_what_the_window_uses(tmp_path, monkeypatch):
+    graph = json.loads(scan(tmp_path, monkeypatch, a_py="def one():\n    two()\n\ndef two():\n    pass\n").body)
+    assert graph["links"] == [
+        {"source": "function:a.py:one", "target": "function:a.py:two", "type": "call"}]
+    assert [n["id"] for n in graph["nodes"]] == [
+        "repo-root", "file:a.py", "function:a.py:one", "function:a.py:two"]
+    assert graph["nodes"][2]["parent"] == "file:a.py"
+    assert not any({"code", "qualname", "path", "line", "end_line"} & n.keys() for n in graph["nodes"])
+
+
+def test_calls_are_capped_also_when_reopened(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "MAX_FRONTEND_LINKS", 1)
+    first = scan(tmp_path, monkeypatch, a_py="def a(): b(); c()\ndef b(): pass\ndef c(): pass\n")
+    asyncio.run(first.background())
+    again = asyncio.run(main.map_repo(str(tmp_path / "repo")))
+    assert again.background is None
+    assert [len(json.loads(r.body)["links"]) for r in (first, again)] == [1, 1]
+    assert sum(l.get("type") == "call" for l in main.all_links) == 2

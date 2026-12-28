@@ -316,20 +316,27 @@ def _is_ollama_alive() -> bool:
         return False
 
 
-def _lean(nodes: list) -> list:
-    """
-    Nodes without their source, for the renderer. Full source stays in server
-    memory and the on-disk cache for AI analysis and call-flow queries.
-    """
-    return [{k: v for k, v in n.items() if k not in ("code", "refs")} for n in nodes]
+# Fields of a node that the window never reads
+_BACKEND_FIELDS = frozenset({"code", "refs", "path", "qualname", "line", "end_line"})
+# Large repositories have hundreds of thousands of calls, more than the window
+# can hold. Call graphs and the AI use the full set kept here.
+MAX_FRONTEND_LINKS = 50_000
 
 
 def _graph_response(nodes: list, links: list) -> JSONResponse:
     """
-    A graph for the renderer. Returned as a finished response, since FastAPI
-    would otherwise check every value of what is plain data already.
+    A graph for the window: nodes without their source and other fields it does
+    not use, and only the call links, since nodes already name their parent.
+
+    Returned as a finished response, since FastAPI would otherwise check every
+    value of what is plain data already.
     """
-    return JSONResponse({"nodes": _lean(nodes), "links": links})
+    calls = [l for l in links if l.get("type") == "call"]
+    if len(calls) > MAX_FRONTEND_LINKS:
+        print(f"Loom: Capping call links {len(calls)} -> {MAX_FRONTEND_LINKS} for frontend")
+        calls = calls[:MAX_FRONTEND_LINKS]
+    lean = [{k: v for k, v in n.items() if k not in _BACKEND_FIELDS} for n in nodes]
+    return JSONResponse({"nodes": lean, "links": calls})
 
 
 def _link_calls(nodes: list) -> list:
@@ -679,15 +686,7 @@ async def map_repo(path: str):
     scc_map, scc_members = detect_sccs(call_graph)
     _rebuild_nodes_by_id()
 
-    # Large repositories have hundreds of thousands of calls, more than the
-    # window can hold. Call graphs and the AI use the full set kept here.
-    MAX_FRONTEND_LINKS = 50_000
-    struct_links = [l for l in all_links if l.get("type") != "call"]
-    call_links   = [l for l in all_links if l.get("type") == "call"]
-    if len(call_links) > MAX_FRONTEND_LINKS:
-        print(f"Loom: Capping call links {len(call_links)} -> {MAX_FRONTEND_LINKS} for frontend")
-        call_links = call_links[:MAX_FRONTEND_LINKS]
-    response = _graph_response(local_all_nodes, struct_links + call_links)
+    response = _graph_response(local_all_nodes, all_links)
     # The window does not have to wait for the cache
     response.background = BackgroundTask(
         _save_cache, clean_path, fingerprint, local_all_nodes, all_links,
