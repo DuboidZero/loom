@@ -460,7 +460,7 @@ export default function App() {
   const abortRef = useRef(null); // stops the analysis of the previous node
   const [details, setDetails] = useState("");
   const [leftOut, setLeftOut] = useState(0); // lines the explanation could not take into account
-  const [explained, setExplained] = useState(null); // 'short' or 'full' once an explanation is complete
+  const [canAnalyse, setCanAnalyse] = useState(false); // nothing is saved for this node yet
 
   // Filters of the main graph
   const [hiddenLangs, setHiddenLangs] = useState(new Set());
@@ -620,24 +620,32 @@ export default function App() {
     setChatContextNode(selected);
 
     const newMessages = [...chatMessages, { role: 'user', content: msg }];
-    setChatMessages(newMessages);
     setChatInput('');
     await requestAnswer(newMessages, context);
   };
 
-  /** Streams the answer to the last message into the chat. */
-  const requestAnswer = async (messages, context) => {
+  /**
+   * Streams the answer to the last message into the chat. `detailed` asks for a
+   * longer one. An answer keeps its `context`, to be asked again about the same
+   * node, and `other`, its longer or shorter version. `previous` is the answer
+   * it replaces, which comes back if there is no new one.
+   */
+  const requestAnswer = async (messages, context, { detailed = false, other, previous } = {}) => {
+    setChatMessages(messages);
     setOllamaNotice(null);
     setChatLoading(true);
     let answer = '';
     let extras = {}; // `chain` and `left_out`, which come before the answer
-    const showAnswer = (content) => setChatMessages([...messages, { role: 'assistant', content, ...extras }]);
+    const showAnswer = (content) => setChatMessages(
+      [...messages, { role: 'assistant', content, context, detailed, other, ...extras }]);
 
     try {
       const res = await fetch(`${API}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages, context })
+        body: JSON.stringify({
+          messages: messages.map(({ role, content }) => ({ role, content })), context, detailed
+        })
       });
       if (!res.ok) throw new Error(`Server returned ${res.status}`);
 
@@ -663,7 +671,11 @@ export default function App() {
       }
     } catch (e) {
       if (e.message.includes(OLLAMA_OFFLINE)) {
-        setOllamaNotice({ status: await whyOllamaIsOffline(), pending: { messages, context } });
+        if (previous) setChatMessages([...messages, previous]);
+        setOllamaNotice({
+          status: await whyOllamaIsOffline(),
+          pending: { messages, context, options: { detailed, other, previous } },
+        });
       } else if (/model .*not found/i.test(e.message)) {
         setOllamaNotice({ status: 'no-model', pending: null });
       } else {
@@ -673,6 +685,21 @@ export default function App() {
       setChatLoading(false);
     }
   };
+
+  /** Asks the last question again, for a new answer of the same length. */
+  const regenerateAnswer = useStable(() => {
+    const previous = chatMessages.at(-1);
+    const { context, detailed, other } = previous;
+    requestAnswer(chatMessages.slice(0, -1), context, { detailed, other, previous });
+  });
+
+  /** Switches the last answer between short and detailed. Each is only written once. */
+  const toggleAnswerDetail = useStable(() => {
+    const { other, ...previous } = chatMessages.at(-1);
+    const question = chatMessages.slice(0, -1);
+    if (other) setChatMessages([...question, { ...other, other: previous }]);
+    else requestAnswer(question, previous.context, { detailed: !previous.detailed, other: previous, previous });
+  });
 
   /** Why there is no answer from Ollama: 'unreachable', 'stopped' or 'missing'. */
   const whyOllamaIsOffline = async () => {
@@ -721,10 +748,10 @@ export default function App() {
       setOllamaNotice({ status: 'failed', pending });
       return;
     }
-    // The side panel gave up on its analysis for the same reason
-    if (selected && details.includes('OLLAMA_OFFLINE')) inspectNode(selected);
-    if (pending) await requestAnswer(pending.messages, pending.context);
+    if (pending) await requestAnswer(pending.messages, pending.context, pending.options);
     else setOllamaNotice({ status: 'ready', pending: null });
+    // The side panel gave up on its analysis for the same reason
+    if (selected && details.includes('OLLAMA_OFFLINE')) analyse(selected);
   };
 
   // Keyboard shortcuts
@@ -1157,26 +1184,24 @@ export default function App() {
       });
     } else {
       setSelectedNodes(new Set());
-      inspectNode(node);
+      setSelected(node);
     }
   };
 
   /**
-   * Selects a node and has the AI explain it, showing the text as it is written:
-   * a few sentences, or everything worth knowing if `detailed`. The backend
-   * saves explanations; `regenerate` asks for a new one.
-   * Files are only selected: they are too large for the model.
+   * Has the AI explain a node in the side panel, showing the text as it is
+   * written. With `savedOnly` it just shows what the AI wrote earlier: the model
+   * does one thing at a time, so an analysis nobody asked for delays the chat.
    */
-  const inspectNode = async (node, { detailed = false, regenerate = false } = {}) => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-    }
+  const analyse = async (node, { savedOnly = false } = {}) => {
+    abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
-    setSelected(node);
-    setExplained(null);
+    setCanAnalyse(false);
     setLeftOut(0);
+    setDetails(savedOnly ? '' : "SCANNING...\n");
+    if (!node) return;
 
     if (node.type === "file") {
       setDetails("SYSTEM: FILE NODE SELECTED.\n\nPress Ctrl+1 to view source, or Ctrl+2 to ask the AI Assistant about this file.");
@@ -1188,7 +1213,6 @@ export default function App() {
       ? (node.id.split(':')[1] || node.label)
       : repoPath.replace(/\\/g, "/") + "/" + (node.id.split(':')[1] || node.label);
 
-    setDetails("SCANNING...\n");
     if (isSymbol(node)) {
       try {
         const res = await fetch(`${API}/get-details`, {
@@ -1199,8 +1223,7 @@ export default function App() {
             label: node.label,
             node_type: node.type,
             file_path: filePath,
-            detailed,
-            regenerate
+            saved_only: savedOnly
           }),
           signal: controller.signal
         });
@@ -1243,7 +1266,7 @@ export default function App() {
                 accumulated += evt.content;
                 setDetails(accumulated);
               }
-              if (evt.done) setExplained(detailed ? 'full' : 'short');
+              if (evt.missing) setCanAnalyse(true);
             } catch (_) {}
           }
         }
@@ -1253,6 +1276,11 @@ export default function App() {
       }
     }
   };
+
+  // Whatever changes the selection, the side panel follows
+  useEffect(() => {
+    analyse(selected, { savedOnly: true });
+  }, [selected]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /**
    * Opens the call graph of a function: what calls it ('reverse') or what it
@@ -1332,17 +1360,9 @@ export default function App() {
 
   // Stable, or the main graph and the sidebar would render each time App does
   const onNodeClick = useStable(handleNodeClick);
-  const onSidebarSelect = useStable((node) => {
-    if (node === null) {
-      setSelected(null);
-      setDetails('');
-    } else {
-      inspectNode(node);
-    }
-  });
   const onChainSelect = useStable((id) => {
     const node = nodes.find(n => n.id === id);
-    if (node) inspectNode(node);
+    if (node) setSelected(node);
   });
   const toggleIgnored = useStable(() => triggerScan(repoPath, !includeIgnored));
   const toggleSidebar = useCallback(() => setSidebarCollapsed(c => !c), []);
@@ -1466,7 +1486,7 @@ export default function App() {
             <Sidebar
               nodes={nodes}
               selectedNodeId={selected?.id}
-              onNodeSelect={onSidebarSelect}
+              onNodeSelect={setSelected}
               hiddenLangs={hiddenLangs}
               onHiddenLangsChange={setHiddenLangs}
               hiddenTypes={hiddenTypes}
@@ -1759,22 +1779,10 @@ export default function App() {
                             {details}
                           </ReactMarkdown>
                           {leftOut > 0 && isSymbol(selected) && <div className="left-out-note">{leftOutNote(leftOut)}</div>}
-                          {explained && isSymbol(selected) && (
-                            <div style={{ display: 'flex', gap: 'var(--space-sm)' }}>
-                              <button
-                                style={styles.btnTertiary}
-                                onClick={() => inspectNode(selected, { detailed: explained === 'short' })}
-                              >
-                                {explained === 'short' ? 'More detail' : 'Less detail'}
-                              </button>
-                              <button
-                                style={styles.btnTertiary}
-                                title="Ask the AI again"
-                                onClick={() => inspectNode(selected, { detailed: explained === 'full', regenerate: true })}
-                              >
-                                Regenerate
-                              </button>
-                            </div>
+                          {canAnalyse && (
+                            <button style={styles.btnTertiary} onClick={() => analyse(selected)}>
+                              Explain this
+                            </button>
                           )}
                         </div>
                       </div>
@@ -2171,6 +2179,8 @@ export default function App() {
           chatLoading={chatLoading}
           sendChatMessage={sendChatMessage}
           onSelectNode={onChainSelect}
+          onRegenerate={regenerateAnswer}
+          onToggleDetail={toggleAnswerDetail}
           ollamaNotice={ollamaNotice}
           onStartOllama={startOllamaFromChat}
           onDismissOllamaNotice={() => setOllamaNotice(null)}

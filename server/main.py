@@ -429,6 +429,7 @@ class DetailRequest(BaseModel):
     file_path: str
     detailed: bool = False  # the full explanation instead of a short one
     regenerate: bool = False  # ask again, although there is a saved one
+    saved_only: bool = False  # `missing` if there is no saved one, without asking the model
 
 class ReverseCallFlowRequest(BaseModel):
     function_id: str
@@ -964,6 +965,7 @@ class ChatRequest(BaseModel):
     """The conversation so far, and what is selected (buildChatContext in App.js)."""
     messages: list[dict]
     context: dict
+    detailed: bool = False  # a longer answer to the same question
 
 class NodeSourceRequest(BaseModel):
     node_id: str
@@ -1100,6 +1102,10 @@ async def get_details(req: DetailRequest):
                 yield _event(done=True)
                 return
 
+            if req.saved_only:
+                yield _event(missing=True)
+                return
+
             time.sleep(SETTLE_TIME)
             if _latest_explanation is not this_request:
                 return
@@ -1135,7 +1141,7 @@ async def chat(req: ChatRequest):
 
             def build(budget):
                 nonlocal shown
-                messages, shown = chat_prompt(_graph(), req.context, req.messages, budget)
+                messages, shown = chat_prompt(_graph(), req.context, req.messages, budget, req.detailed)
                 return _payload(messages, MAX_ANSWER, temperature=0.3, top_p=0.6)
 
             attempts = _fit(build, MAX_ANSWER)

@@ -49,6 +49,10 @@ REMIND_ANSWER = (
     "Now answer the question in the first sentence, and add at most three more. No introduction, no headings, "
     "no closing summary."
 )
+REMIND_DETAIL = (
+    "Now answer the question in detail: first the answer itself, then the code that shows it, and the cases where it "
+    "is different. Say each thing once. No introduction and no closing summary."
+)
 _ASKS_TO_EXPLAIN = re.compile(r"^\W*(please |can you |could you )?(explain|describe|summari[sz]e|what does .*\bdo\b|what is (this|it))", re.I)
 _ASKS_FOR_MORE = re.compile(r"detail|step.by.step|in depth|line.by.line|thorough|\blong|walk me through|list\b|\ball\b|every", re.I)
 
@@ -373,11 +377,12 @@ def explain_prompt(graph: Graph, node: dict, detailed: bool, docs: str, budget: 
 MAX_HISTORY = 12
 
 
-def chat_prompt(graph: Graph, context: dict, history: list, budget: int) -> tuple:
+def chat_prompt(graph: Graph, context: dict, history: list, budget: int, detailed: bool = False) -> tuple:
     """
     Messages that answer the last one in `history` about the selected node, and
     what the window shows with the answer: `chain`, the call order if the
     question is about that, and `left_out`, the lines of code that did not fit.
+    `detailed` asks for a longer answer than usual.
 
     `context` describes the selection, as sent by the window.
     """
@@ -433,13 +438,14 @@ def chat_prompt(graph: Graph, context: dict, history: list, budget: int) -> tupl
     if asks_for_flow:
         # The answer is in the call order, so that stays closest to the question
         parts.insert(parts.index(about), about_file)
+        parts.append(f"---\n\n{REMIND_DETAIL}" if detailed else "")
     else:
         parts.append(about_file)
-        more = _ASKS_FOR_MORE.search(question)
+        more = detailed or _ASKS_FOR_MORE.search(question)
         if _ASKS_TO_EXPLAIN.search(question):
             reminder = EXPLAIN_IN_DETAIL if more else REMIND_EXPLAIN
             parts.append("---\n\n" + reminder.format(name=context.get("nodeLabel", "it")))
-        elif not more:
-            parts.append("---\n\n" + REMIND_ANSWER)
+        elif detailed or not more:
+            parts.append("---\n\n" + (REMIND_DETAIL if detailed else REMIND_ANSWER))
     system = {"role": "system", "content": "\n\n".join(p.strip("\n") for p in parts if p)}
     return [system, *earlier, *history[-1:]], {"chain": chain if asks_for_flow else [], "left_out": left_out}

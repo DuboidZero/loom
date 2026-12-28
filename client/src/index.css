@@ -1605,6 +1605,28 @@ canvas {
   border-color: var(--text-tertiary);
 }
 
+/* Below an AI answer: copy, answer again, more detail */
+.chat-actions {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.chat-action {
+  display: flex;
+  padding: 4px;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  color: #777;
+  cursor: pointer;
+}
+
+.chat-action:hover {
+  color: #ddd;
+  background: var(--border-subtle);
+}
+
 /* --- What an AI answer is based on --- */
 .chat-chain {
   margin-bottom: 8px;
