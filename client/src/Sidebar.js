@@ -124,7 +124,7 @@ function toggled(set, value) {
   return next;
 }
 
-export default function Sidebar({
+function Sidebar({
   nodes, selectedNodeId, onNodeSelect, workspaceName, collapsed, onToggleCollapse, width,
   hiddenLangs, onHiddenLangsChange, hiddenTypes, onHiddenTypesChange,
   showRelationships, onShowRelationshipsChange,
@@ -261,3 +261,7 @@ export default function Sidebar({
     </div>
   );
 }
+
+// Memoised: rendering every row takes long in large repositories, and App
+// renders on each word of an answer
+export default React.memo(Sidebar);

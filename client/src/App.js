@@ -1,4 +1,4 @@
-import React, { Suspense, useMemo, useState, useEffect, useRef, useCallback } from "react";
+import React, { Suspense, useMemo, useState, useEffect, useRef, useCallback, useLayoutEffect } from "react";
 import { Canvas, useThree } from "@react-three/fiber";
 import { CameraControls, Text, PerspectiveCamera, Line, Float, ContactShadows, Billboard, Html } from "@react-three/drei";
 import { invoke } from "@tauri-apps/api/core";
@@ -313,6 +313,85 @@ function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, doc
     return () => cancelAnimationFrame(rafId);
   }, [selected, layout, reach, aspect, sphereRadius, focusSignal, dockOpen]);
   return <CameraControls ref={controls} makeDefault minDistance={10} maxDistance={sphereRadius * 10} />;
+}
+
+/** The color of a node in the main graph. The selected one stands out. */
+function nodeColorOf(node, selected) {
+  if (selected?.id === node.id) return "#00ff88";
+  if (node.type === "root") return "#ff0000";
+  if (node.type === "file") {
+    return LANGUAGES[extensionOf(node.label)]?.color || "#ffffff";
+  }
+  return NODE_TYPES[node.type]?.color || "#888888";
+}
+
+/**
+ * Everything in the main graph; `view` comes from createLayout().view(). It is
+ * memoised, or each key typed in the chat and each word of an answer would
+ * rebuild every sphere and line. Pass callbacks through useStable().
+ */
+const MapScene = React.memo(function MapScene({
+  view, sphereRadius, selected, selectedNodes, onNodeClick, focusSignal, dockOpen,
+}) {
+  const { positions } = view;
+  // Larger groups are seen from further away, so their labels grow with them
+  const labelScale = Math.min(Math.max(view.reach / 20, 1), 1.4);
+  return (
+    <Suspense fallback={null}>
+      <CameraHandler selected={selected} layout={positions} reach={view.reach} sphereRadius={sphereRadius} focusSignal={focusSignal} dockOpen={dockOpen} />
+      <PerspectiveCamera makeDefault position={[0, sphereRadius * 2, sphereRadius * 2.8]} fov={35} far={10000} />
+      <ambientLight intensity={0.15} />
+      <pointLight position={[20, 100, 20]} intensity={2.5} color="#a3ff5c" />
+      {view.nodes.map(n => {
+        const isMultiSelected = selectedNodes.has(n.id);
+        const nodeColor = nodeColorOf(n, selected);
+
+        return positions[n.id] && (
+          <Float key={`${n.id}-${isMultiSelected}`} position={positions[n.id]} speed={2}>
+            {isMultiSelected && (
+              <mesh>
+                <ringGeometry args={[
+                  (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.3,
+                  (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.5,
+                  32
+                ]} />
+                <meshBasicMaterial color="#00ffff" transparent opacity={0.8} />
+              </mesh>
+            )}
+            <mesh onClick={(e) => onNodeClick(e, n)}>
+              <sphereGeometry args={[n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8]} />
+              <meshStandardMaterial
+                color={nodeColor}
+                emissive={nodeColor}
+                emissiveIntensity={selected?.id === n.id ? 3 : 1.5}
+              />
+            </mesh>
+            <Billboard position={[0, 4, 0]}>
+              <Label fontSize={0.8 * labelScale} color="#e8e8ea">{n.label}</Label>
+            </Billboard>
+          </Float>
+        );
+      })}
+      {view.links.map((l, i) => (
+        <Line
+          key={i}
+          points={[positions[l.source], positions[l.target]]}
+          color={l.type === 'call' ? '#a3ff5c' : '#8a8a96'}
+          lineWidth={l.type === 'call' ? 1.5 : 0.8}
+          transparent
+          opacity={0.65}
+        />
+      ))}
+      <ContactShadows position={[0, -40, 0]} opacity={0.3} scale={200} blur={2.5} far={40} />
+    </Suspense>
+  );
+});
+
+/** The same function on every render, which always runs the latest `fn`. */
+function useStable(fn) {
+  const latest = useRef(fn);
+  useLayoutEffect(() => { latest.current = fn; });
+  return useCallback((...args) => latest.current(...args), []);
 }
 
 /**
@@ -1048,7 +1127,7 @@ export default function App() {
         const x = pos[0] + offsetX;
         const y = pos[1] + offsetY;
         const r = n.type === "root" ? 20 : n.type === "file" ? 15 : 12;
-        const color = view === 'callers' ? '#a3ff5c' : (getNodeColor ? getNodeColor(n) : '#a3ff5c');
+        const color = view === 'callers' ? '#a3ff5c' : nodeColorOf(n, selected);
 
         svgContent += `  <circle cx="${x}" cy="${y}" r="${r + 3}" fill="${color}" opacity="0.2"/>
 `;
@@ -1254,21 +1333,22 @@ export default function App() {
   );
   const { nodes: filteredNodes, links: filteredLinks, positions: layoutPositions } = graphView;
   const { sphereRadius } = layout;
-  // Larger groups are seen from further away, so their labels grow with them
-  const labelScale = Math.min(Math.max(graphView.reach / 20, 1), 1.4);
   const callGraphLayout = useMemo(() => layoutCallGraph(filteredGraph?.nodes || []), [filteredGraph]);
   // Graphs share their space with the side panels, so nothing hides behind them
   const inspectorWidth = !selected ? 0 : inspectorCollapsed ? 28 : rightWidth;
   const callGraphWidth = inspectorNode ? `(100% - ${CALL_PANEL_WIDTH})` : '100%';
 
-  const getNodeColor = (node) => {
-    if (selected?.id === node.id) return "#00ff88";
-    if (node.type === "root") return "#ff0000";
-    if (node.type === "file") {
-      return LANGUAGES[extensionOf(node.label)]?.color || "#ffffff";
+  // Stable, or the main graph and the sidebar would render each time App does
+  const onNodeClick = useStable(handleNodeClick);
+  const onSidebarSelect = useStable((node) => {
+    if (node === null) {
+      setSelected(null);
+      setDetails('');
+    } else {
+      inspectNode(node);
     }
-    return NODE_TYPES[node.type]?.color || "#888888";
-  };
+  });
+  const toggleSidebar = useCallback(() => setSidebarCollapsed(c => !c), []);
 
   // Stable, or the installers would run their checks on every render
   const handleGitReady = useCallback(() => setGitReady(true), []);
@@ -1383,14 +1463,7 @@ export default function App() {
             <Sidebar
               nodes={nodes}
               selectedNodeId={selected?.id}
-              onNodeSelect={node => {
-                if (node === null) {
-                  setSelected(null);
-                  setDetails('');
-                } else {
-                  inspectNode(node);
-                }
-              }}
+              onNodeSelect={onSidebarSelect}
               hiddenLangs={hiddenLangs}
               onHiddenLangsChange={setHiddenLangs}
               hiddenTypes={hiddenTypes}
@@ -1399,7 +1472,7 @@ export default function App() {
               onShowRelationshipsChange={setShowRelationships}
               workspaceName={workspaceName}
               collapsed={sidebarCollapsed}
-              onToggleCollapse={() => setSidebarCollapsed(c => !c)}
+              onToggleCollapse={toggleSidebar}
               width={sidebarCollapsed ? undefined : leftWidth}
             />
             {!sidebarCollapsed && (
@@ -1727,53 +1800,15 @@ export default function App() {
               )}
 
               <Canvas shadows onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
-                <Suspense fallback={null}>
-                <CameraHandler selected={selected} layout={layoutPositions} reach={graphView.reach} sphereRadius={sphereRadius} focusSignal={cameraFocusSignal} dockOpen={dockOpen} />
-                <PerspectiveCamera makeDefault position={[0, sphereRadius * 2, sphereRadius * 2.8]} fov={35} far={10000} />
-                <ambientLight intensity={0.15} />
-                <pointLight position={[20, 100, 20]} intensity={2.5} color="#a3ff5c" />
-                {filteredNodes.map(n => {
-                  const isMultiSelected = selectedNodes.has(n.id);
-                  const nodeColor = getNodeColor(n);
-
-                  return layoutPositions[n.id] && (
-                    <Float key={`${n.id}-${isMultiSelected}`} position={layoutPositions[n.id]} speed={2}>
-                      {isMultiSelected && (
-                        <mesh>
-                          <ringGeometry args={[
-                            (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.3,
-                            (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.5,
-                            32
-                          ]} />
-                          <meshBasicMaterial color="#00ffff" transparent opacity={0.8} />
-                        </mesh>
-                      )}
-                      <mesh onClick={(e) => handleNodeClick(e, n)}>
-                        <sphereGeometry args={[n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8]} />
-                        <meshStandardMaterial
-                          color={nodeColor}
-                          emissive={nodeColor}
-                          emissiveIntensity={selected?.id === n.id ? 3 : 1.5}
-                        />
-                      </mesh>
-                      <Billboard position={[0, 4, 0]}>
-                        <Label fontSize={0.8 * labelScale} color="#e8e8ea">{n.label}</Label>
-                      </Billboard>
-                    </Float>
-                  );
-                })}
-                {filteredLinks.map((l, i) => (
-                  <Line
-                    key={i}
-                    points={[layoutPositions[l.source], layoutPositions[l.target]]}
-                    color={l.type === 'call' ? '#a3ff5c' : '#8a8a96'}
-                    lineWidth={l.type === 'call' ? 1.5 : 0.8}
-                    transparent
-                    opacity={0.65}
-                  />
-                ))}
-                <ContactShadows position={[0, -40, 0]} opacity={0.3} scale={200} blur={2.5} far={40} />
-                </Suspense>
+                <MapScene
+                  view={graphView}
+                  sphereRadius={sphereRadius}
+                  selected={selected}
+                  selectedNodes={selectedNodes}
+                  onNodeClick={onNodeClick}
+                  focusSignal={cameraFocusSignal}
+                  dockOpen={dockOpen}
+                />
               </Canvas>
             </>
           )}
