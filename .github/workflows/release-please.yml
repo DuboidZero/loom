@@ -72,4 +72,9 @@ jobs:
           TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
           node client/scripts/update-info.js "$TAG" signatures latest.json
+          # Every installer it names must really be attached to the release
+          gh release view "$TAG" --json assets --jq '.assets[].name' > assets.txt
+          for name in $(jq -r '.platforms[].url | split("/") | last' latest.json | sort -u); do
+            grep -qxF "$name" assets.txt || { echo "::error::$name is missing from the release"; exit 1; }
+          done
           gh release upload "$TAG" latest.json --clobber
