@@ -1861,7 +1861,8 @@ export default function App() {
                 )
               )}
 
-              <Canvas frameloop={isLarge(graphView) ? 'demand' : 'always'} onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
+              {/* Nothing moves in a large graph, nor in the empty one while Loom scans */}
+              <Canvas frameloop={isLarge(graphView) || filteredNodes.length === 0 ? 'demand' : 'always'} onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
                 <MapScene
                   view={graphView}
                   sphereRadius={sphereRadius}
