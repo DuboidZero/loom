@@ -69,8 +69,11 @@ function ExplorerIcon() {
   );
 }
 
-/** One row of the tree, with the rows nested in it once it is expanded. */
-function TreeItem({ node, depth, ...shared }) {
+/**
+ * One row of the tree, with the rows nested in it once it is expanded. Memoised,
+ * so a row only renders when something it receives changes.
+ */
+const TreeItem = React.memo(function TreeItem({ node, depth, ...shared }) {
   const { childrenOf, hiddenTypes, search, selectedNodeId, onNodeSelect } = shared;
   const [expanded, setExpanded] = useState(false);
 
@@ -115,7 +118,7 @@ function TreeItem({ node, depth, ...shared }) {
       ))}
     </div>
   );
-}
+});
 
 /** A copy of a Set, with the value added or, if it was there, removed. */
 function toggled(set, value) {
@@ -142,6 +145,10 @@ function Sidebar({
     const types = new Set(nodes.filter(isSymbol).map(n => n.type));
     return Object.keys(NODE_TYPES).filter(type => types.has(type));
   }, [nodes]);
+
+  const query = search.trim().toLowerCase();
+  // Node IDs are `type:path:name`
+  const selectedFile = selectedNodeId && `file:${selectedNodeId.split(':')[1]}`;
 
   const hiddenCount = presentLangs.filter(l => hiddenLangs.has(l)).length
     + presentTypes.filter(t => hiddenTypes.has(t)).length
@@ -253,8 +260,9 @@ function Sidebar({
         {files.filter(f => !hiddenLangs.has(extensionOf(f.label))).map(file => (
           <TreeItem
             key={file.id} node={file} depth={0}
-            childrenOf={childrenOf} hiddenTypes={hiddenTypes} search={search.trim().toLowerCase()}
-            selectedNodeId={selectedNodeId} onNodeSelect={onNodeSelect}
+            childrenOf={childrenOf} hiddenTypes={hiddenTypes} search={query}
+            // Only told to the file it is in, or every row would render again
+            selectedNodeId={file.id === selectedFile ? selectedNodeId : undefined} onNodeSelect={onNodeSelect}
           />
         ))}
       </div>
