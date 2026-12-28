@@ -188,16 +188,19 @@ Repository path or GitHub URL
 <summary><strong>🐧 Linux</strong></summary>
 <br />
 
+Download the latest `.AppImage` or `.deb` from [Releases](https://github.com/DuboidZero/loom/releases), and run these where you saved it.
+
 **AppImage (universal)**
 ```bash
-chmod +x Loom_4.0.0_amd64.AppImage
-./Loom_4.0.0_amd64.AppImage
+chmod +x Loom_*_amd64.AppImage
+./Loom_*_amd64.AppImage
 ```
+
+Keep it in a folder you can write to, so that it can update itself.
 
 **Debian / Ubuntu (.deb)**
 ```bash
-sudo dpkg -i loom_4.0.0_amd64.deb
-loom
+sudo apt install ./Loom_*_amd64.deb
 ```
 
 > Tested on Arch Linux. Should work on any modern x86-64 distribution.
