@@ -167,7 +167,8 @@ def test_replaces_an_old_git_but_can_do_without(windows):
 
 def test_says_why_there_is_no_git(windows, monkeypatch):
     windows.online = False
-    assert "internet" in prepare()[-1]["error"]
+    error = prepare()[-1]["error"]
+    assert "internet" in error and "ConnectionError: offline" in error  # the reason, for bug reports
     windows.online, windows.status = True, 403
     assert "too many requests" in prepare()[-1]["error"]
     monkeypatch.setattr(gitsetup.sys, "platform", "linux")

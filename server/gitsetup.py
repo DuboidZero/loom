@@ -148,7 +148,8 @@ def fetch_git():
         if not use_git(path):
             raise GitDownloadError("Git was downloaded, but does not run on this computer.")
     except requests.RequestException as e:
-        raise GitDownloadError("Git could not be downloaded. Check your internet connection.") from e
+        raise GitDownloadError("Git could not be downloaded. Check your internet connection.\n\n"
+                               f"Details: {type(e).__name__}: {str(e)[:300]}") from e
     except (OSError, zipfile.BadZipFile) as e:
         raise GitDownloadError(f"Git could not be unpacked: {e}") from e
     for version in os.listdir(OWN_GIT):
