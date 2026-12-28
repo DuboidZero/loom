@@ -168,7 +168,7 @@ Repository path or GitHub URL
   ```bash
   ollama pull qwen2.5-coder:7b
   ```
-- **Git** — required for GitHub repository import.
+- **Git** — only needed to import GitHub repositories. On Windows, Loom fetches its own copy if you have none.
 
 ---
 

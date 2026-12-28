@@ -16,7 +16,7 @@ import os, re, json, shutil, requests, stat, time, sys, hashlib, logging, thread
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from gitsetup import ensure_git, use_git
+from gitsetup import GitDownloadError, ensure_git, fetch_git, needs_download, use_git
 from gitignore import kept_files
 from parsing import process_file_wrapper, resolve_calls
 from prompts import MAX_ANSWER, MAX_BRIEF, Graph, chat_prompt, explain_prompt, path_of
@@ -821,6 +821,30 @@ def build_forward_call_flow(function_id: str, max_depth: int, max_nodes: int):
     }
 
 
+@app.post("/prepare-git")
+def prepare_git():
+    """
+    Makes sure that there is a Git to clone with, which on Windows may mean
+    fetching one. Streams `progress` in percent, then `done` or `error`.
+    """
+    def generate():
+        try:
+            if needs_download():
+                for percent in fetch_git():
+                    yield _event(progress=percent)
+        except GitDownloadError as e:
+            logger.exception("Loom: could not fetch Git")
+            if not ensure_git():  # an older one will do
+                yield _event(error=str(e))
+                return
+        if ensure_git():
+            yield _event(done=True)
+        else:
+            yield _event(error="Cloning needs Git. Install it with your package manager, and try again.")
+
+    return StreamingResponse(generate(), **_STREAM)
+
+
 @app.get("/map-github")
 async def map_github(repo_url: str, include_ignored: bool = False):
     """
@@ -828,7 +852,7 @@ async def map_github(repo_url: str, include_ignored: bool = False):
     local folder. The clone lasts until the workspace is closed.
     """
     if not ensure_git():
-        return {"error": "Cloning needs Git, and Loom could not find it. Install Git and try again."}
+        return {"error": "Cloning needs Git, and Loom could not find it."}
     if "https://" in repo_url:
         repo_url = "https://" + repo_url.split("https://")[-1].strip()
     

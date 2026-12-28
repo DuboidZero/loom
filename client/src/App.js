@@ -10,7 +10,7 @@ import { createLayout, layoutCallGraph, uniqueNodes } from "./graphData";
 import { HIDDEN_BY_DEFAULT, isCallable, isSymbol, nodeColorOf, syntaxOf } from "./nodeTypes";
 import OllamaInstaller, { checkOllamaInstalled } from './OllamaInstaller';
 import OllamaNotice from './OllamaNotice';
-import GitInstaller from './GitInstaller';
+import { prepareGit } from './prepareGit';
 import { UpdateButton, UpdateSettings, useUpdates } from './Updates';
 import WelcomeScreen, { saveRecentWorkspace } from './WelcomeScreen';
 import Label from './Label';
@@ -195,7 +195,7 @@ function TopMenuBar({
 
         {loading && (
           <span style={{ fontSize: 11, color: '#666', paddingRight: 12, fontFamily: 'var(--font-mono)', animation: 'pulse 1.5s infinite' }}>
-            Scanning...
+            {loading}
           </span>
         )}
 
@@ -400,7 +400,7 @@ function useStable(fn) {
 }
 
 /**
- * The whole window: checks that Git and Ollama are there, then shows the
+ * The whole window: checks that Ollama is there, then shows the
  * welcome screen or the open repository. Holds the state that the sidebar, the
  * graphs, the inspectors and the bottom dock share.
  *
@@ -408,7 +408,6 @@ function useStable(fn) {
  * either direction). `dialog` is what covers it: 'settings', 'about' or null.
  */
 export default function App() {
-  const [gitReady, setGitReady] = useState(false);
   const [ollamaReady, setOllamaReady] = useState(false);
 
   const updates = useUpdates();
@@ -451,7 +450,7 @@ export default function App() {
   const [skipped, setSkipped] = useState(NOTHING_SKIPPED); // what Git ignores
   const [includeIgnored, setIncludeIgnored] = useState(false);
   const [repoPath, setRepoPath] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(null); // what Loom is busy with, as text
 
   // Raised whenever the workspace changes, so a slow scan cannot fill the
   // graph after it was closed or replaced
@@ -1387,7 +1386,6 @@ export default function App() {
   const toggleSidebar = useCallback(() => setSidebarCollapsed(c => !c), []);
 
   // Stable, or the installers would run their checks on every render
-  const handleGitReady = useCallback(() => setGitReady(true), []);
   const handleOllamaReady = useCallback(() => setOllamaReady(true), []);
 
   // Reopen the last repository
@@ -1406,19 +1404,26 @@ export default function App() {
   const triggerScan = useCallback(async (path, withIgnored = false) => {
     if (!path) return;
     const scanId = ++scanIdRef.current;
-    setLoading(true);
+    setLoading('Scanning...');
     setSelected(null);
     setSelectedNodes(new Set());
     setDetails('');
     setView('map');
     const cleanPath = path.replace(/\\/g, '/');
     let endpoint = `${API}/map-repo?path=${encodeURIComponent(cleanPath)}`;
-    if (isGithubRepositoryUrl(path)) {
+    const isGithub = isGithubRepositoryUrl(path);
+    if (isGithub) {
       endpoint = `${API}/map-github?repo_url=${encodeURIComponent(path.trim())}`;
     }
     if (withIgnored) endpoint += '&include_ignored=true';
     try {
       await backendReady();
+      if (isGithub) {
+        const showProgress = (text) => { if (scanId === scanIdRef.current) setLoading(text); };
+        await prepareGit(percent => showProgress(`Getting Git, only needed once: ${percent}%`));
+        if (scanId !== scanIdRef.current) return;
+        showProgress('Cloning...');
+      }
       const res = await fetch(endpoint);
       const data = await res.json();
       if (scanId !== scanIdRef.current) return;
@@ -1434,7 +1439,7 @@ export default function App() {
       if (scanId !== scanIdRef.current) return;
       alert('Error: ' + e.message);
     }
-    setLoading(false);
+    setLoading(null);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Lets the user pick a folder, and opens it. */
@@ -1450,7 +1455,7 @@ export default function App() {
   /** Closes the repository. The backend forgets its graph and deletes any clone. */
   const handleCloseWorkspace = useCallback(async () => {
     const scanId = ++scanIdRef.current;
-    setLoading(true);
+    setLoading('Closing...');
     try {
       await fetch(`${API}/close-workspace`, { method: 'POST' });
     } catch { }
@@ -1462,12 +1467,8 @@ export default function App() {
     setDetails('');
     localStorage.removeItem(LAST_WORKSPACE_KEY);
     setView('map');
-    setLoading(false);
+    setLoading(null);
   }, []);
-
-  if (!gitReady) {
-    return <GitInstaller onReady={handleGitReady} />;
-  }
 
   if (!ollamaReady) {
     return <OllamaInstaller onReady={handleOllamaReady} />;
@@ -1677,7 +1678,7 @@ export default function App() {
                     Created by Dhruv Inamdar<br /><br />
 
                     <span style={styles.aboutSection}>LICENSING</span><br />
-                    This distribution bundles Git for Windows, which is licensed under the GNU General Public License (GPL) v2.0. In accordance with the GPL v2.0, the source code for the bundled Git components is available at: https://github.com/git/git.
+                    Loom uses Git to clone repositories. It is not part of this distribution: on Windows computers without Git, Loom downloads MinGit from the Git for Windows project (https://gitforwindows.org) when a repository is cloned for the first time. Git is licensed under the GNU General Public License, version 2.0.
                     <br /><br />
                     Loom itself is licensed under the Apache License, Version 2.0. A copy of this license is included with this distribution.<br /><br />
 
