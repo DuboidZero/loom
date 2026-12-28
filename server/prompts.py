@@ -53,6 +53,8 @@ REMIND_DETAIL = (
     "Now answer the question in detail: first the answer itself, then the code that shows it, and the cases where it "
     "is different. Say each thing once. No introduction and no closing summary."
 )
+# Goes into the question, which may itself ask for a short answer
+WANTS_MORE = "\n\n(You answered this briefly before. I want the long version now: at least five sentences.)"
 _ASKS_TO_EXPLAIN = re.compile(r"^\W*(please |can you |could you )?(explain|describe|summari[sz]e|what does .*\bdo\b|what is (this|it))", re.I)
 _ASKS_FOR_MORE = re.compile(r"detail|step.by.step|in depth|line.by.line|thorough|\blong|walk me through|list\b|\ball\b|every", re.I)
 
@@ -425,11 +427,16 @@ def chat_prompt(graph: Graph, context: dict, history: list, budget: int, detaile
         earlier.insert(0, message)
     callers = _fitting(_caller_blocks(graph, node_id, 3, 1500), room)
 
-    parts = [head, _block("", code, lang) if code else "", _code_note(left_out, source.count("\n") + 1)]
+    # The selected code comes after its surroundings, or a small model answers
+    # about a caller instead
+    parts = [head]
     if callees:
         parts += ["# What it calls", *callees]
     if callers:
         parts += ["# Code that uses it", *callers]
+    if code:
+        parts += [f"# The selected code, `{context.get('nodeLabel', 'unknown')}`", _block("", code, lang),
+                  _code_note(left_out, source.count("\n") + 1)]
     parts.append(about)
     if named:
         # Last, next to the question: small models miss a detail in long code
@@ -448,4 +455,5 @@ def chat_prompt(graph: Graph, context: dict, history: list, budget: int, detaile
         elif detailed or not more:
             parts.append("---\n\n" + (REMIND_DETAIL if detailed else REMIND_ANSWER))
     system = {"role": "system", "content": "\n\n".join(p.strip("\n") for p in parts if p)}
-    return [system, *earlier, *history[-1:]], {"chain": chain if asks_for_flow else [], "left_out": left_out}
+    asked = [{"role": m["role"], "content": m["content"] + (WANTS_MORE if detailed else "")} for m in history[-1:]]
+    return [system, *earlier, *asked], {"chain": chain if asks_for_flow else [], "left_out": left_out}
