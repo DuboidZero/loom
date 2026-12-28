@@ -1,4 +1,5 @@
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -40,6 +41,11 @@ def no_real_ollama(monkeypatch):
     import main
     monkeypatch.setattr(main, "OLLAMA_BASE", "http://127.0.0.1:9")
     monkeypatch.setattr(main, "OLLAMA_URL", "http://127.0.0.1:9/api/chat")
+    # Its own queue, or requests of an earlier test arrive late in this one
+    queue = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(main, "_model_queue", queue)
+    yield
+    queue.shutdown(wait=False, cancel_futures=True)
 
 
 @pytest.fixture

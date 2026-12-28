@@ -79,11 +79,12 @@ jobs:
           SIGN: ${{ inputs.upload_url != '' || inputs.signed == true }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ (inputs.upload_url != '' || inputs.signed == true) && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (inputs.upload_url != '' || inputs.signed == true) && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        # --verbose, because otherwise a failing AppImage gives no reason
         run: |
           if [ "$SIGN" = true ]; then
-            npm run build:linux -- --config src-tauri/release.conf.json
+            npm run build:linux -- --verbose --config src-tauri/release.conf.json
           else
-            npm run build:linux
+            npm run build:linux -- --verbose
           fi
 
       # Installed copies of Loom check these. See client/scripts/update-info.js

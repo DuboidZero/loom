@@ -344,13 +344,13 @@ def _is_ollama_alive() -> bool:
         return False
 
 
-def _use_model(load: bool, timeout: float = 120) -> None:
+def _use_model(load: bool, timeout: float = 120, connect_timeout: float = 2) -> None:
     """
     Loads the model, so the first question does not wait for it, or unloads it
     to free the graphics memory. Does nothing if Ollama is not running.
     """
     try:
-        requests.post(f"{OLLAMA_BASE}/api/generate", timeout=(2, timeout), json={
+        requests.post(f"{OLLAMA_BASE}/api/generate", timeout=(connect_timeout, timeout), json={
             "model": MODEL,
             "keep_alive": KEEP_ALIVE if load else 0,
             "options": {"num_ctx": NUM_CTX},
@@ -1287,7 +1287,8 @@ def shutdown(parent: int):
 
 def _exit() -> None:
     """Ends the backend at once, without leaving the model in graphics memory."""
-    _use_model(False, timeout=1)
+    # Windows takes 2 seconds to notice that nothing listens on a port
+    _use_model(False, timeout=1, connect_timeout=0.3)
     os._exit(0)
 
 def _exit_with_window() -> None:
@@ -1305,4 +1306,4 @@ if __name__ == "__main__":
     if getattr(sys, "frozen", False) and os.name == "posix":
         threading.Thread(target=_exit_with_window, daemon=True).start()
     uvicorn.run(app, host="127.0.0.1", port=PORT)
-    _use_model(False, timeout=1)  # stopped from a terminal
+    _use_model(False, timeout=1, connect_timeout=0.3)  # stopped from a terminal
