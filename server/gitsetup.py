@@ -5,6 +5,7 @@ Only cloning needs Git, so Loom starts and scans local folders without it. A
 fetched Git is the newest MinGit, a small version for use by other programs. It
 stays in Loom's own folder: nothing is installed, and nobody else sees it.
 """
+import errno
 import hashlib
 import os
 import platform
@@ -30,8 +31,45 @@ MAX_AGE = 60 * 24 * 60 * 60  # seconds after which the fetched Git is replaced, 
 _found = False
 
 
+# What can go wrong, in words for the user. The exact error is only logged.
+GIT_ERRORS = {
+    "busy": "GitHub gets too many requests from your network right now. "
+            "Try again in an hour, or install Git from git-scm.com.",
+    "secure": "Git could not be downloaded, because the secure connection to GitHub was cut off. A virus scanner, "
+              "a proxy or a very busy computer can cause this. Try again, or install Git from git-scm.com.",
+    "proxy": "Git could not be downloaded, because the proxy of your network did not let Loom through. "
+             "You can also install Git from git-scm.com.",
+    "slow": "Git could not be downloaded, because GitHub did not answer in time. Please try again.",
+    "offline": "Git could not be downloaded, because the connection to GitHub failed. Check your internet connection.",
+    "github": "Git could not be downloaded, because GitHub answered with an error. Please try again later.",
+    "checksum": "The newest Git has no checksum, so Loom did not use it.",
+    "computer": "There is no Git download for this computer.",
+    "damaged": "The Git download was damaged. Please try again.",
+    "full": "Git could not be unpacked, because the disk is full.",
+    "denied": "Git could not be unpacked, because Loom was not allowed to write its files. "
+              "A virus scanner can cause this. Try again, or install Git from git-scm.com.",
+    "unpack": "Git could not be unpacked. Please try again, or install Git from git-scm.com.",
+    "broken": "Git was downloaded, but does not run on this computer.",
+}
+
+
 class GitDownloadError(Exception):
-    """Git could not be fetched. The message is for the user."""
+    """Git could not be fetched. The reason is one of GIT_ERRORS."""
+
+    def __init__(self, reason: str):
+        super().__init__(GIT_ERRORS[reason])
+        self.reason = reason
+
+
+def _reason(e: Exception) -> str:
+    """Which of GIT_ERRORS a failed download or a failure to unpack is."""
+    for kind, reason in ((requests.exceptions.SSLError, "secure"), (requests.exceptions.ProxyError, "proxy"),
+                         (requests.Timeout, "slow"), (requests.ConnectionError, "offline"),
+                         (requests.exceptions.ChunkedEncodingError, "offline"), (requests.RequestException, "github"),
+                         (PermissionError, "denied")):
+        if isinstance(e, kind):
+            return reason
+    return "full" if getattr(e, "errno", None) == errno.ENOSPC else "unpack"
 
 
 def _own_git() -> str | None:
@@ -98,16 +136,15 @@ def _newest_mingit(connection: requests.Session) -> tuple:
     kind = "arm64" if platform.machine().upper() == "ARM64" else "64-bit"
     release = connection.get(NEWEST, timeout=20)
     if release.status_code in (403, 429):  # 60 requests per hour, shared by everyone behind one address
-        raise GitDownloadError("GitHub gets too many requests from your network right now. "
-                               "Try again in an hour, or install Git from git-scm.com.")
+        raise GitDownloadError("busy")
     release.raise_for_status()
     for asset in release.json()["assets"]:
         if re.fullmatch(rf"MinGit-[\d.]+-{kind}\.zip", asset["name"]):
             algorithm, _, digest = (asset.get("digest") or "").partition(":")
             if algorithm != "sha256" or not digest:
-                raise GitDownloadError("The newest Git has no checksum, so Loom did not use it.")
+                raise GitDownloadError("checksum")
             return asset["name"], asset["browser_download_url"], digest
-    raise GitDownloadError("There is no Git download for this computer.")
+    raise GitDownloadError("computer")
 
 
 def _move(source: str, target: str) -> None:
@@ -147,7 +184,7 @@ def fetch_git():
                     if total:
                         yield min(99, received * 100 // total)
             if checksum.hexdigest() != digest:
-                raise GitDownloadError("The Git download was damaged. Please try again.")
+                raise GitDownloadError("damaged")
             unpacked = os.path.join(work, "git")
             with zipfile.ZipFile(archive) as files:
                 files.extractall(unpacked)
@@ -156,12 +193,9 @@ def fetch_git():
         path = os.path.join(target, "cmd", "git.exe")
         os.utime(path)  # its age counts from now, see MAX_AGE
         if not use_git(path):
-            raise GitDownloadError("Git was downloaded, but does not run on this computer.")
-    except requests.RequestException as e:
-        raise GitDownloadError("Git could not be downloaded. Check your internet connection.\n\n"
-                               f"Details: {type(e).__name__}: {str(e)[:300]}") from e
-    except (OSError, zipfile.BadZipFile) as e:
-        raise GitDownloadError(f"Git could not be unpacked: {e}") from e
+            raise GitDownloadError("broken")
+    except (OSError, zipfile.BadZipFile) as e:  # which includes everything from requests
+        raise GitDownloadError(_reason(e)) from e
     for version in os.listdir(OWN_GIT):
         if os.path.join(OWN_GIT, version) != target:
             shutil.rmtree(os.path.join(OWN_GIT, version), ignore_errors=True)
