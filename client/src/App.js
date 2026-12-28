@@ -1,20 +1,21 @@
 import React, { Suspense, useMemo, useState, useEffect, useRef, useCallback, useLayoutEffect } from "react";
 import { Canvas, useThree } from "@react-three/fiber";
-import { CameraControls, Text, PerspectiveCamera, Line, Float, ContactShadows, Billboard, Html } from "@react-three/drei";
+import { CameraControls, PerspectiveCamera, Line, Float, ContactShadows, Billboard, Html } from "@react-three/drei";
 import { invoke } from "@tauri-apps/api/core";
 import { save, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { API } from './api';
 import { applyFilters, DEFAULT_FILTER_STATE } from "./filters";
 import { createLayout, layoutCallGraph, uniqueNodes } from "./graphData";
-import { HIDDEN_BY_DEFAULT, LANGUAGES, NODE_TYPES, extensionOf, isCallable, isSymbol, syntaxOf } from "./nodeTypes";
+import { HIDDEN_BY_DEFAULT, isCallable, isSymbol, nodeColorOf, syntaxOf } from "./nodeTypes";
 import OllamaInstaller, { checkOllamaInstalled } from './OllamaInstaller';
 import GitInstaller from './GitInstaller';
 import WelcomeScreen, { saveRecentWorkspace } from './WelcomeScreen';
+import Label from './Label';
+import LargeGraph from './LargeGraph';
 import Sidebar from './Sidebar';
 import ReactMarkdown from 'react-markdown';
 import logo from './logo.png';
-import labelFont from './fonts/NotoSans-Regular.ttf';
 import BottomDock, { leftOutNote } from './BottomDock';
 
 const LAST_WORKSPACE_KEY = 'loom_last_workspace';
@@ -239,14 +240,6 @@ function TopMenuBar({
   );
 }
 
-/**
- * Text in the 3D scene. It uses a font that ships with Loom: the default one is
- * downloaded, and the whole interface waits for it, forever when offline.
- */
-function Label(props) {
-  return <Text font={labelFont} {...props} />;
-}
-
 /** Resolves once the backend answers. It starts together with the window. */
 async function backendReady() {
   for (let tries = 0; ; tries++) {
@@ -293,6 +286,7 @@ function CallGraphCamera({ width, depth }) {
 function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, dockOpen }) {
   const controls = useRef();
   const aspect = useThree(state => state.size.width / state.size.height);
+  const invalidate = useThree(state => state.invalidate);
   useEffect(() => {
     // The controls do not exist until the scene is drawn once, for example
     // right after returning from the call graph
@@ -310,21 +304,16 @@ function CameraHandler({ selected, layout, reach, sphereRadius, focusSignal, doc
         const defaultHeight   = sphereRadius * 2;
         controls.current?.setLookAt(0, defaultHeight, defaultDistance, 0, 0, 0, true);
       }
+      invalidate(); // large graphs are only drawn on demand
     });
     return () => cancelAnimationFrame(rafId);
-  }, [selected, layout, reach, aspect, sphereRadius, focusSignal, dockOpen]);
+  }, [selected, layout, reach, aspect, sphereRadius, focusSignal, dockOpen, invalidate]);
   return <CameraControls ref={controls} makeDefault minDistance={10} maxDistance={sphereRadius * 10} />;
 }
 
-/** The color of a node in the main graph. The selected one stands out. */
-function nodeColorOf(node, selected) {
-  if (selected?.id === node.id) return "#00ff88";
-  if (node.type === "root") return "#ff0000";
-  if (node.type === "file") {
-    return LANGUAGES[extensionOf(node.label)]?.color || "#ffffff";
-  }
-  return NODE_TYPES[node.type]?.color || "#888888";
-}
+// Up to this many nodes float gently, and each is drawn on its own
+const MAX_SINGLE_NODES = 150;
+const isLarge = (view) => view.nodes.length > MAX_SINGLE_NODES;
 
 /**
  * Everything in the main graph; `view` comes from createLayout().view(). It is
@@ -343,47 +332,56 @@ const MapScene = React.memo(function MapScene({
       <PerspectiveCamera makeDefault position={[0, sphereRadius * 2, sphereRadius * 2.8]} fov={35} far={10000} />
       <ambientLight intensity={0.15} />
       <pointLight position={[20, 100, 20]} intensity={2.5} color="#a3ff5c" />
-      {view.nodes.map(n => {
-        const isMultiSelected = selectedNodes.has(n.id);
-        const nodeColor = nodeColorOf(n, selected);
-
-        return positions[n.id] && (
-          <Float key={`${n.id}-${isMultiSelected}`} position={positions[n.id]} speed={2}>
-            {isMultiSelected && (
-              <mesh>
-                <ringGeometry args={[
-                  (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.3,
-                  (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.5,
-                  32
-                ]} />
-                <meshBasicMaterial color="#00ffff" transparent opacity={0.8} />
-              </mesh>
-            )}
-            <mesh onClick={(e) => onNodeClick(e, n)}>
-              <sphereGeometry args={[n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8]} />
-              <meshStandardMaterial
-                color={nodeColor}
-                emissive={nodeColor}
-                emissiveIntensity={selected?.id === n.id ? 3 : 1.5}
-              />
-            </mesh>
-            <Billboard position={[0, 4, 0]}>
-              <Label fontSize={0.8 * labelScale} color="#e8e8ea">{n.label}</Label>
-            </Billboard>
-          </Float>
-        );
-      })}
-      {view.links.map((l, i) => (
-        <Line
-          key={i}
-          points={[positions[l.source], positions[l.target]]}
-          color={l.type === 'call' ? '#a3ff5c' : '#8a8a96'}
-          lineWidth={l.type === 'call' ? 1.5 : 0.8}
-          transparent
-          opacity={0.65}
+      {isLarge(view) ? (
+        <LargeGraph
+          view={view} labelScale={labelScale}
+          selected={selected} selectedNodes={selectedNodes} onNodeClick={onNodeClick}
         />
-      ))}
-      <ContactShadows position={[0, -40, 0]} opacity={0.3} scale={200} blur={2.5} far={40} />
+      ) : (
+        <>
+          {view.nodes.map(n => {
+            const isMultiSelected = selectedNodes.has(n.id);
+            const nodeColor = nodeColorOf(n, selected);
+
+            return positions[n.id] && (
+              <Float key={`${n.id}-${isMultiSelected}`} position={positions[n.id]} speed={2}>
+                {isMultiSelected && (
+                  <mesh>
+                    <ringGeometry args={[
+                      (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.3,
+                      (n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8) * 1.5,
+                      32
+                    ]} />
+                    <meshBasicMaterial color="#00ffff" transparent opacity={0.8} />
+                  </mesh>
+                )}
+                <mesh onClick={(e) => onNodeClick(e, n)}>
+                  <sphereGeometry args={[n.type === "root" ? 3.5 : n.type === "file" ? 2.2 : 0.8]} />
+                  <meshStandardMaterial
+                    color={nodeColor}
+                    emissive={nodeColor}
+                    emissiveIntensity={selected?.id === n.id ? 3 : 1.5}
+                  />
+                </mesh>
+                <Billboard position={[0, 4, 0]}>
+                  <Label fontSize={0.8 * labelScale} color="#e8e8ea">{n.label}</Label>
+                </Billboard>
+              </Float>
+            );
+          })}
+          {view.links.map((l, i) => (
+            <Line
+              key={i}
+              points={[positions[l.source], positions[l.target]]}
+              color={l.type === 'call' ? '#a3ff5c' : '#8a8a96'}
+              lineWidth={l.type === 'call' ? 1.5 : 0.8}
+              transparent
+              opacity={0.65}
+            />
+          ))}
+          <ContactShadows position={[0, -40, 0]} opacity={0.3} scale={200} blur={2.5} far={40} />
+        </>
+      )}
     </Suspense>
   );
 });
@@ -1825,7 +1823,7 @@ export default function App() {
                 )
               )}
 
-              <Canvas shadows onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
+              <Canvas frameloop={isLarge(graphView) ? 'demand' : 'always'} onPointerMissed={(e) => { if (e.button !== 0) return; setSelected(null); }} style={{ ...styles.canvas, width: `calc(100% - ${inspectorWidth}px)` }}>
                 <MapScene
                   view={graphView}
                   sphereRadius={sphereRadius}
@@ -1894,7 +1892,7 @@ export default function App() {
                 </div>
               </div>
 
-              <Canvas shadows onPointerMissed={() => { }} style={{ ...styles.canvas, width: `calc(${callGraphWidth})` }}>
+              <Canvas onPointerMissed={() => { }} style={{ ...styles.canvas, width: `calc(${callGraphWidth})` }}>
                 <Suspense fallback={null}>
                 <CallGraphCamera width={callGraphLayout.width} depth={callGraphLayout.depth} />
                 <PerspectiveCamera makeDefault position={[0, 50, 100]} fov={35} />

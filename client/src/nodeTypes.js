@@ -87,3 +87,13 @@ const SYNTAX = {
 
 /** Name of a file's language in the source viewer and in Markdown, if known. */
 export const syntaxOf = (name) => SYNTAX[extensionOf(name)];
+
+/** The color of a node in the main graph. The selected one stands out. */
+export function nodeColorOf(node, selected) {
+  if (selected?.id === node.id) return "#00ff88";
+  if (node.type === "root") return "#ff0000";
+  if (node.type === "file") {
+    return LANGUAGES[extensionOf(node.label)]?.color || "#ffffff";
+  }
+  return NODE_TYPES[node.type]?.color || "#888888";
+}
