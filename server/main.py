@@ -16,7 +16,7 @@ import os, re, json, shutil, requests, stat, time, sys, hashlib, logging, thread
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from gitsetup import GitDownloadError, ensure_git, fetch_git, needs_download, use_git
+from gitsetup import GIT_ERRORS, GitDownloadError, ensure_git, fetch_git, needs_download, use_git
 from gitignore import kept_files
 from parsing import process_file_wrapper, resolve_calls
 from prompts import MAX_ANSWER, MAX_BRIEF, Graph, chat_prompt, explain_prompt, path_of
@@ -835,7 +835,7 @@ def prepare_git():
         except GitDownloadError as e:
             logger.exception("Loom: could not fetch Git")
             if not ensure_git():  # an older one will do
-                yield _event(error=str(e))
+                yield _event(error=GIT_ERRORS[e.reason])
                 return
         if ensure_git():
             yield _event(done=True)

@@ -1,5 +1,6 @@
 """Loom on a computer without Git, as on a new Windows PC."""
 import asyncio
+import errno
 import hashlib
 import io
 import json
@@ -11,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 import gitsetup
 import main
@@ -166,9 +168,24 @@ def test_replaces_an_old_git_but_can_do_without(windows):
 
 def test_says_why_there_is_no_git(windows, monkeypatch):
     windows.online = False
-    error = prepare()[-1]["error"]
-    assert "internet" in error and "ConnectionError: offline" in error  # the reason, for bug reports
+    assert "internet" in prepare()[-1]["error"]
     windows.online, windows.status = True, 403
     assert "too many requests" in prepare()[-1]["error"]
     monkeypatch.setattr(gitsetup.sys, "platform", "linux")
     assert "package manager" in prepare()[-1]["error"]
+
+
+@pytest.mark.parametrize("error, words", [
+    (requests.exceptions.SSLError("x"), "secure connection"), (requests.exceptions.ProxyError("x"), "proxy of your network"),
+    (requests.exceptions.ConnectTimeout("x"), "in time"), (requests.exceptions.ReadTimeout("x"), "in time"),
+    (requests.exceptions.ConnectionError("x"), "internet"), (requests.exceptions.ChunkedEncodingError("x"), "internet"),
+    (requests.exceptions.HTTPError("x"), "answered with an error"), (requests.exceptions.JSONDecodeError("x", "", 0), "answered with an error"),
+    (OSError(errno.ENOSPC, "x"), "disk is full"), (PermissionError(errno.EACCES, "x"), "not allowed"),
+    (OSError("x"), "could not be unpacked"), (zipfile.BadZipFile("x"), "could not be unpacked")])
+def test_tells_kinds_of_failures_apart(windows, monkeypatch, error, words):
+    """In words of its own: the text of an error can hold paths and addresses."""
+    def fail(*_):
+        raise error
+    monkeypatch.setattr(gitsetup, "_newest_mingit", fail)
+    message = prepare()[-1]["error"]
+    assert words in message and message in gitsetup.GIT_ERRORS.values()
