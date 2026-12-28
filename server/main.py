@@ -15,6 +15,7 @@ from git import Repo
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.background import BackgroundTask
 from pydantic import BaseModel
 import tempfile
 import uvicorn
@@ -23,6 +24,8 @@ from multiprocessing import Pool, cpu_count
 # Scanned graphs are kept on disk, so an unchanged repository reopens instantly
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".loom", "graph_cache")
 CACHE_VERSION = 3  # raise this whenever nodes or links change shape
+
+_cache_lock = threading.Lock()  # one cache file is written at a time
 
 def _get_cache_path(repo_path: str) -> str:
     """The cache file of a repository, named after a hash of its path."""
@@ -76,8 +79,12 @@ def _save_cache(repo_path: str, fingerprint: str,
             # JSON only has string keys; loading turns them back into numbers
             "scc_members": {str(k): v for k, v in smm.items()},
         }
-        with open(cache_path, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        # dumps() is about three times as fast as dump(). The file appears under
+        # its final name once complete, as Loom may be closed at any time.
+        with _cache_lock:
+            with open(cache_path + ".tmp", "w", encoding="utf-8") as f:
+                f.write(json.dumps(data))
+            os.replace(cache_path + ".tmp", cache_path)
         print(f"Loom: Cache saved → {cache_path}")
     except Exception as e:
         print(f"Loom: Cache save failed: {e}")
@@ -634,17 +641,13 @@ async def map_repo(path: str):
     cached = _try_load_cache(clean_path, fingerprint)
     if cached:
         print(f"Loom: Cache HIT for {clean_path} ({len(file_paths)} files)")
-        call_graph = {}
-        reverse_call_graph = {}
-        scc_map.clear()
-        scc_members.clear()
         all_nodes = cached["nodes"]
         all_links = cached["links"]
-        call_graph.update(cached["call_graph"])
-        reverse_call_graph.update(cached["reverse_call_graph"])
-        scc_map.update(cached["scc_map"])
-        for k, v in cached["scc_members"].items():
-            scc_members[int(k)] = v
+        # Replaced, not changed: the old ones may still be on their way to disk
+        call_graph = cached["call_graph"]
+        reverse_call_graph = cached["reverse_call_graph"]
+        scc_map = cached["scc_map"]
+        scc_members = {int(k): v for k, v in cached["scc_members"].items()}
         _rebuild_nodes_by_id()
         return _graph_response(all_nodes, all_links)
 
@@ -676,11 +679,6 @@ async def map_repo(path: str):
     scc_map, scc_members = detect_sccs(call_graph)
     _rebuild_nodes_by_id()
 
-    _save_cache(clean_path, fingerprint,
-                local_all_nodes, all_links,
-                call_graph, reverse_call_graph,
-                scc_map, scc_members)
-
     # Large repositories have hundreds of thousands of calls, more than the
     # window can hold. Call graphs and the AI use the full set kept here.
     MAX_FRONTEND_LINKS = 50_000
@@ -689,7 +687,12 @@ async def map_repo(path: str):
     if len(call_links) > MAX_FRONTEND_LINKS:
         print(f"Loom: Capping call links {len(call_links)} -> {MAX_FRONTEND_LINKS} for frontend")
         call_links = call_links[:MAX_FRONTEND_LINKS]
-    return _graph_response(local_all_nodes, struct_links + call_links)
+    response = _graph_response(local_all_nodes, struct_links + call_links)
+    # The window does not have to wait for the cache
+    response.background = BackgroundTask(
+        _save_cache, clean_path, fingerprint, local_all_nodes, all_links,
+        call_graph, reverse_call_graph, scc_map, scc_members)
+    return response
 
 
 def detect_sccs(cg: dict) -> tuple:
@@ -1595,7 +1598,7 @@ async def purge_graph_cache():
     deleted = freed = 0
     try:
         for entry in os.scandir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else ():
-            if entry.is_file() and entry.name.endswith(".json"):
+            if entry.is_file() and entry.name.endswith((".json", ".json.tmp")):
                 size = entry.stat().st_size
                 os.remove(entry.path)
                 deleted += 1
