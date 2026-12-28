@@ -461,7 +461,7 @@ export default function App() {
   const [selected, setSelected] = useState(null);
   const abortRef = useRef(null); // stops the analysis of the previous node
   const [details, setDetails] = useState("");
-  const [canExpand, setCanExpand] = useState(false); // a short explanation is complete
+  const [explained, setExplained] = useState(null); // 'short' or 'full' once an explanation is complete
 
   // Filters of the main graph
   const [hiddenLangs, setHiddenLangs] = useState(new Set());
@@ -1182,10 +1182,11 @@ export default function App() {
 
   /**
    * Selects a node and has the AI explain it, showing the text as it is written:
-   * a few sentences, or everything worth knowing if `detailed`.
+   * a few sentences, or everything worth knowing if `detailed`. The backend
+   * saves explanations; `regenerate` asks for a new one.
    * Files are only selected: they are too large for the model.
    */
-  const inspectNode = async (node, detailed = false) => {
+  const inspectNode = async (node, { detailed = false, regenerate = false } = {}) => {
     if (abortRef.current) {
       abortRef.current.abort();
     }
@@ -1193,7 +1194,7 @@ export default function App() {
     abortRef.current = controller;
 
     setSelected(node);
-    setCanExpand(false);
+    setExplained(null);
 
     if (node.type === "file") {
       setDetails("SYSTEM: FILE NODE SELECTED.\n\nPress Ctrl+1 to view source, or Ctrl+2 to ask the AI Assistant about this file.");
@@ -1216,7 +1217,8 @@ export default function App() {
             label: node.label,
             node_type: node.type,
             file_path: filePath,
-            detailed
+            detailed,
+            regenerate
           }),
           signal: controller.signal
         });
@@ -1258,7 +1260,7 @@ export default function App() {
                 accumulated += evt.content;
                 setDetails(accumulated);
               }
-              if (evt.done) setCanExpand(!detailed);
+              if (evt.done) setExplained(detailed ? 'full' : 'short');
             } catch (_) {}
           }
         }
@@ -1599,8 +1601,8 @@ export default function App() {
                   <div style={styles.formGroup}>
                     <label style={styles.label}>GRAPH CACHE</label>
                     <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '0 0 var(--space-md) 0', lineHeight: 1.5 }}>
-                      Loom keeps the graph of every project you scan in ~/.loom/graph_cache, so it reopens instantly.
-                      Purging deletes all of them. Your code is not touched, and the next scan starts from scratch.
+                      Loom keeps the graph of every project you scan, and the AI's explanations, in ~/.loom/graph_cache,
+                      so they open instantly. Purging deletes all of them. Your code is not touched, and the next scan starts from scratch.
                     </p>
                     <button
                       id="btn-purge-cache"
@@ -1769,13 +1771,22 @@ export default function App() {
                           >
                             {details}
                           </ReactMarkdown>
-                          {canExpand && isSymbol(selected) && (
-                            <button
-                              style={styles.btnTertiary}
-                              onClick={() => inspectNode(selected, true)}
-                            >
-                              More detail
-                            </button>
+                          {explained && isSymbol(selected) && (
+                            <div style={{ display: 'flex', gap: 'var(--space-sm)' }}>
+                              <button
+                                style={styles.btnTertiary}
+                                onClick={() => inspectNode(selected, { detailed: explained === 'short' })}
+                              >
+                                {explained === 'short' ? 'More detail' : 'Less detail'}
+                              </button>
+                              <button
+                                style={styles.btnTertiary}
+                                title="Ask the AI again"
+                                onClick={() => inspectNode(selected, { detailed: explained === 'full', regenerate: true })}
+                              >
+                                Regenerate
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>

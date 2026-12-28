@@ -405,15 +405,16 @@ def _rebuild_nodes_by_id() -> None:
 def _build_adjacency_lists(links: list) -> tuple:
     """
     Turns call links into two lookups without duplicates: what each node calls,
-    and what calls it. Holds lists, not sets, so both can be cached as JSON.
+    and what calls it. Both keep the order of the links, so the same repository
+    gives the same prompts, and saved explanations are found again.
     """
-    fwd: dict = defaultdict(set)
-    rev: dict = defaultdict(set)
+    fwd: dict = defaultdict(dict)  # as ordered sets
+    rev: dict = defaultdict(dict)
     for lnk in links:
         if lnk.get('type') == 'call':
             src, tgt = lnk['source'], lnk['target']
-            fwd[src].add(tgt)
-            rev[tgt].add(src)
+            fwd[src][tgt] = None
+            rev[tgt][src] = None
     return (
         {k: list(v) for k, v in fwd.items()},
         {k: list(v) for k, v in rev.items()},
@@ -426,6 +427,7 @@ class DetailRequest(BaseModel):
     node_type: str
     file_path: str
     detailed: bool = False  # the full explanation instead of a short one
+    regenerate: bool = False  # ask again, although there is a saved one
 
 class ReverseCallFlowRequest(BaseModel):
     function_id: str
@@ -1050,6 +1052,30 @@ CHAT_RULES = (
 )
 
 
+def _explanation_path(payload: dict) -> str:
+    """
+    Where the answer to a request is saved. Named after everything that can
+    change it, so an edited function, caller or prompt gives a new one.
+    """
+    question = json.dumps([payload["model"], payload["messages"], payload["options"]])
+    name = hashlib.sha256(question.encode()).hexdigest()
+    return os.path.join(CACHE_DIR, "explanations", f"{name}.md")
+
+
+def _save_explanation(path: str, text: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        logger.exception("Loom: could not save an explanation")
+
+
+# How long a node must stay selected before the model starts on it, in seconds
+SETTLE_TIME = 0.25
+_latest_explanation = None  # the request that counts; older ones stop
+
 def build_contextual_prompt(node_id, node_label, node_type, node_code):
     """
     Code around a node, to help the AI explain it: up to 5 callers with their
@@ -1124,12 +1150,15 @@ async def get_details(req: DetailRequest):
     """
     Explains a node with the AI model, in a few sentences or in detail. Streams
     server-sent events: `content` with the next piece of text, then `done`, or
-    `error`.
+    `error`. Finished explanations are saved, and need no Ollama the next time.
+
+    Only the latest request is worked on: whoever clicks through the graph
+    does not wait for the nodes passed on the way.
     """
+    global _latest_explanation
+    this_request = _latest_explanation = object()
+
     def generate():
-        if not _is_ollama_alive():
-            yield f"data: {json.dumps({'error': 'Ollama is not running.'})}\n\n"
-            return
         try:
             actual_path = req.file_path
             if not os.path.exists(actual_path):  # a repository cloned from GitHub
@@ -1187,8 +1216,25 @@ async def get_details(req: DetailRequest):
                 }
             }
 
+            saved = _explanation_path(payload)
+            if os.path.isfile(saved) and not req.regenerate:
+                with open(saved, encoding="utf-8") as f:
+                    yield f"data: {json.dumps({'content': f.read()})}\n\n"
+                yield f"data: {json.dumps({'done': True})}\n\n"
+                return
+
+            time.sleep(SETTLE_TIME)
+            if _latest_explanation is not this_request:
+                return
+            if not _is_ollama_alive():
+                yield f"data: {json.dumps({'error': 'Ollama is not running.'})}\n\n"
+                return
+
+            text = ""
             with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=300) as r:
                 for line in r.iter_lines():
+                    if _latest_explanation is not this_request:
+                        return
                     if line:
                         chunk = json.loads(line)
                         if chunk.get("error"):
@@ -1196,8 +1242,12 @@ async def get_details(req: DetailRequest):
                             return
                         token = chunk.get("message", {}).get("content", "")
                         if token:
+                            text += token
                             yield f"data: {json.dumps({'content': token})}\n\n"
                         if chunk.get("done"):
+                            # "length" would mean that it was cut off
+                            if text and chunk.get("done_reason", "stop") == "stop":
+                                _save_explanation(saved, text)
                             break
             yield f"data: {json.dumps({'done': True})}\n\n"
         except Exception as e:
@@ -1402,7 +1452,10 @@ async def close_workspace():
 
 @app.delete("/graph-cache")
 async def purge_graph_cache():
-    """Deletes the cached graph of every repository. The open graph stays."""
+    """
+    Deletes the cached graph of every repository, and all saved explanations.
+    The open graph stays.
+    """
     deleted = freed = 0
     try:
         for entry in os.scandir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else ():
@@ -1411,6 +1464,10 @@ async def purge_graph_cache():
                 os.remove(entry.path)
                 deleted += 1
                 freed += size
+        explanations = os.path.join(CACHE_DIR, "explanations")
+        if os.path.isdir(explanations):
+            freed += sum(entry.stat().st_size for entry in os.scandir(explanations))
+            shutil.rmtree(explanations)
         return {"status": "ok", "deleted": deleted, "freed": freed}
     except OSError:
         logger.exception("Loom: purging the graph cache failed")

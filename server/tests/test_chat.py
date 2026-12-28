@@ -99,3 +99,57 @@ def test_explanations_are_short_unless_asked(ollama, tmp_path, monkeypatch):
     assert "60 words at most" in brief and "in detail" in full
     # What stays the same for the next symbol comes first, and the code last
     assert brief.index("About this project") < brief.index("def run()") < brief.index("def add(a, b)")
+
+
+@pytest.fixture
+def explain(ollama, tmp_path, monkeypatch):
+    """explain(**options) asks for an explanation of add() in a.py."""
+    monkeypatch.setattr(main, "CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(main, "SETTLE_TIME", 0)
+    source = tmp_path / "repo" / "a.py"
+    source.parent.mkdir()
+    source.write_text("def add(a, b): return a + b\n")
+
+    def scan():
+        asyncio.run(main.map_repo(str(source.parent)))
+        main._model_queue.submit(int).result(timeout=5)
+        ollama.clear()
+
+    def run(**options):
+        return asyncio.run(main.get_details(main.DetailRequest(
+            node_id="function:a.py:add", label="add", node_type="function", file_path=str(source), **options)))
+    run.source, run.scan = source, scan
+    scan()
+    return run
+
+
+def test_explanations_are_saved_until_the_code_changes(ollama, explain, monkeypatch):
+    answer = [{"content": "It adds."}, {"done": True}]
+    assert read(explain()) == read(explain()) == answer
+    assert len(ollama) == 1
+    read(explain(detailed=True))
+    assert len(ollama) == 2
+    read(explain(regenerate=True))
+    assert len(ollama) == 3
+
+    explain.source.write_text("def add(a, b): return b + a\n")
+    explain.scan()
+    assert read(explain()) == answer
+    assert len(ollama) == 1
+
+    with monkeypatch.context() as off:
+        off.setattr(main, "OLLAMA_BASE", "http://127.0.0.1:9")
+        assert read(explain()) == answer  # a saved one needs no Ollama
+        assert "Ollama is not running" in read(explain(regenerate=True))[0]["error"]
+
+    asyncio.run(main.purge_graph_cache())
+    read(explain())
+    assert len(ollama) == 2
+
+
+def test_only_the_latest_node_is_explained(ollama, explain):
+    passed = explain()
+    latest = explain(detailed=True)
+    assert read(passed) == []
+    assert read(latest)[-1] == {"done": True}
+    assert len(ollama) == 1
