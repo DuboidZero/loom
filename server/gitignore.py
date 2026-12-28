@@ -6,7 +6,7 @@ subfolders.
 import os
 import tempfile
 
-import git
+from gitsetup import ensure_git, git
 
 
 def _git(folder: str, *args) -> tuple:
@@ -33,8 +33,10 @@ def _inside_repository(folder: str) -> bool:
 def kept_files(folder: str) -> set | None:
     """
     Full paths of all files that Git does not ignore, also in repositories
-    inside this one. None if Git cannot tell.
+    inside this one. None if Git cannot tell, or is not there.
     """
+    if not ensure_git():
+        return None
     kept = set()
     with tempfile.TemporaryDirectory() as empty:
         # Lets Git apply the rules to a folder that is not a repository

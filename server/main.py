@@ -16,7 +16,7 @@ import os, re, json, shutil, requests, stat, time, sys, hashlib, logging, thread
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-import git
+from gitsetup import ensure_git, use_git
 from gitignore import kept_files
 from parsing import process_file_wrapper, resolve_calls
 from prompts import MAX_ANSWER, MAX_BRIEF, Graph, chat_prompt, explain_prompt, path_of
@@ -293,27 +293,8 @@ async def update_config(conf: ConfigUpdate) -> dict:
     OLLAMA_URL = f"{OLLAMA_BASE}/api/chat"
     
     if conf.customGitPath:
-        os.environ["GIT_PYTHON_GIT_EXECUTABLE"] = conf.customGitPath
-        git.refresh()
+        use_git(conf.customGitPath)
     return {"status": "Config updated in backend."}
-
-
-def setup_git_env() -> None:
-    """
-    Points GitPython at the Git that ships with Loom on Windows. Everywhere
-    else, or if that copy is missing, the system's own Git is used.
-    """
-    if sys.platform == "win32":
-        base_path = os.path.dirname(sys.executable)
-        portable_git = os.path.join(base_path, "resources", "git-portable", "bin", "git.exe")
-        if os.path.exists(portable_git):
-            os.environ["GIT_PYTHON_GIT_EXECUTABLE"] = portable_git
-            print(f"Loom: Using bundled Git at {portable_git}")
-        else:
-            print("Loom: Bundled Git not found, falling back to system PATH.")
-    git.refresh()
-
-setup_git_env()
 
 # Where GitHub repositories are cloned. Emptied at startup, in case the last
 # session ended before it could clean up.
@@ -846,6 +827,8 @@ async def map_github(repo_url: str, include_ignored: bool = False):
     Clones a GitHub repository, latest commit only, and scans it like any
     local folder. The clone lasts until the workspace is closed.
     """
+    if not ensure_git():
+        return {"error": "Cloning needs Git, and Loom could not find it. Install Git and try again."}
     if "https://" in repo_url:
         repo_url = "https://" + repo_url.split("https://")[-1].strip()
     
