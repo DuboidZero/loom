@@ -55,15 +55,17 @@ Understanding a new codebase used to take days. With Loom, it takes minutes.
 
 <div align="center">
 
-<!-- Replace paths below with your actual screenshots -->
-
 | 3D Call Graph | AI Code Assistant |
 |:---:|:---:|
-| ![Call Graph](client/images/screenshot-graph.png) | ![AI Chat](client/images/screenshot-ai.png) |
+| ![A file and its functions in the 3D graph](client/images/screenshot-graph.png) | ![An answer with the order of calls above it](client/images/screenshot-ai.png) |
 
-| Source Viewer | Welcome Screen |
+| Reverse Call Graph | Source Viewer |
 |:---:|:---:|
-| ![Source Viewer](client/images/screenshot-source.png) | ![Welcome](client/images/screenshot-welcome.png) |
+| ![Every function that uses the selected one](client/images/screenshot-callgraph.png) | ![The source code below the graph](client/images/screenshot-source.png) |
+
+| Explanations | Welcome Screen |
+|:---:|:---:|
+| ![A short explanation of the selected function](client/images/screenshot-explain.png) | ![The welcome screen](client/images/screenshot-welcome.png) |
 
 </div>
 
@@ -73,7 +75,7 @@ Understanding a new codebase used to take days. With Loom, it takes minutes.
 
 | Feature | Description |
 |---|---|
-| 🕸 **Interactive 3D Call Graph** | Interactive 3D call graph built with Three.js. Rotate, zoom, and explore your entire codebase spatially. |
+| 🕸 **Interactive 3D Call Graph** | Interactive 3D call graph built with Three.js. Rotate, zoom, and explore your entire codebase spatially. Large repositories stay smooth. |
 | 👁 **Integrated Source Viewer** | Click any node to read its full implementation inline, with syntax highlighting, without leaving Loom. |
 | ⎇ **GitHub Import** | Paste a GitHub URL. Loom clones and analyzes the repo automatically. |
 | 🔁 **Reverse Call Graph** | Flip the graph instantly — see everything that calls a given function, not just what it calls. |
@@ -81,7 +83,10 @@ Understanding a new codebase used to take days. With Loom, it takes minutes.
 | 📤 **JSON & SVG Export** | Export the full call graph as structured JSON for downstream tooling, or as SVG. |
 | ⚡ **Graph Caching** | Large repos are cached after the first scan. Subsequent loads are instant. |
 | 🌐 **Multi-language Support** | Broad language support, including Python, JavaScript/TypeScript, Go, Rust, Java, C/C++, C#, and more. |
-| 🤖 **AI Code Assistant** | Ask questions about any selected node. The AI receives additional context: source, callers and callees. |
+| 🧹 **Only Your Code** | Files that Git ignores, virtual environments and minified code are left out, so the graph shows what you wrote. |
+| 🤖 **AI Code Assistant** | Short, direct answers about any function, class or whole file, with more detail on request. They are based on the call graph, and explanations are saved, so each is written only once. |
+| 🧭 **Call Order** | Ask how something works, and Loom lists the calls in order above the answer. Click one to open that function. |
+| 🔄 **Automatic Updates** | New versions install when you close Loom (`.exe`, AppImage) or with one click (`.msi`, `.deb`). Every update is signed. |
 
 ---
 
@@ -123,7 +128,7 @@ flowchart TD
     D --> E[Scope-aware\nCall Resolution]
     E --> F[Call Graph Builder\nNodes + Edges]
 
-    F --> G[SCC Analysis\nKosaraju's Algorithm]
+    F --> G[SCC Analysis\nTarjan's Algorithm]
     F --> H[Reverse Call Graph]
 
     G & H --> I[(Graph Cache\n~/.loom/)]
@@ -131,7 +136,7 @@ flowchart TD
     I --> J[FastAPI Server\nlocalhost]
 
     J --> K[React Frontend]
-    K --> L[Three.js\n3D Force Graph]
+    K --> L[Three.js\n3D Graph]
     K --> M[Monaco\nSource Viewer]
     K --> N[Ollama\nAI Assistant]
 ```
@@ -149,7 +154,7 @@ Repository path or GitHub URL
         ↓
   Graph: nodes (classes, methods, functions, ...) + edges (calls)
         ↓
-  Kosaraju SCC pass → cycle detection
+  Tarjan SCC pass → cycle detection
         ↓
   JSON cache persisted to ~/.loom/graph_cache/
         ↓
@@ -164,7 +169,7 @@ Repository path or GitHub URL
 
 ### Prerequisites
 
-- **[Ollama](https://ollama.com)** — required for AI features. Install it, then pull a model:
+- **[Ollama](https://ollama.com)** — only needed for the AI features. On Windows, Loom can install it for you, along with the model. On Linux, install it, then get the model:
   ```bash
   ollama pull qwen2.5-coder:7b
   ```
@@ -211,7 +216,7 @@ sudo apt install ./Loom_*_amd64.deb
 <summary><strong>🔨 Build from Source</strong></summary>
 <br />
 
-**Requirements:** Node.js 18+, Python 3.11+, Rust (stable)
+**Requirements:** Node.js 22+, Python 3.11+, Rust (stable)
 
 ```bash
 # 1. Clone
@@ -219,19 +224,21 @@ git clone https://github.com/DuboidZero/loom.git
 cd loom
 
 # 2. Frontend dependencies
-cd client && npm install
+cd client && npm install && cd ..
 
 # 3. Backend dependencies
-cd ../server && pip install -r requirements.txt
+python -m venv loom-venv && loom-venv/bin/pip install -r server/requirements.txt   # Linux
+pip install -r server/requirements.txt                                             # Windows
 
 # 4. Dev mode: starts the backend and the window
-cd ..
 ./dev.fish   # Linux
 dev.bat      # Windows
 ```
 
 **Produce a distributable:**
 ```bash
+cd client
+
 # Linux (AppImage + .deb)
 npm run build:linux
 
@@ -276,17 +283,19 @@ Results are persisted to `~/.loom/graph_cache/` and keyed by a fingerprint of th
 
 ### 4 · Explore
 
-Navigate the 3D graph freely. Click any node to open its source in the integrated viewer. Toggle between forward and reverse perspectives. Filter by file, language, or call depth.
+Navigate the 3D graph freely. Click any node to open its source in the integrated viewer. Toggle between forward and reverse perspectives. Search it, or filter it by language and type. In a call graph, choose how many calls deep it goes.
 
 ### 5 · Ask the AI (Optional)
 
-If you have [Ollama](https://ollama.com) running locally, Loom includes an AI assistant. Select any node, open the chat, and ask a question. The assistant receives additional context for its answer:
+With [Ollama](https://ollama.com) on your computer, Loom includes an AI assistant. Select any node, open the chat, and ask a question. Nothing is sent to the AI until you ask. It then gets:
 
-- The selected function's full source code
-- Up to 3 caller function bodies
-- The direct callee body
-- Call graph relationships
-- Your full conversation history
+- The selected code
+- Up to 8 functions that it calls, and up to 3 that use it
+- Functions that you name in your question
+- The order of calls, if you ask how something works
+- Your recent messages
+
+Everything has to fit into what the model can read at once. If the selected code is too long for that, Loom tells you how many lines it left out.
 
 It's a useful tool for getting oriented in unfamiliar code. It is not the point of Loom.
 
@@ -314,7 +323,7 @@ The graph is the product. Everything else — the source viewer, the AI assistan
 |---|---|
 | Desktop shell | [Tauri v2](https://tauri.app) (Rust) |
 | Frontend framework | [React 19](https://react.dev) |
-| 3D visualization | [Three.js](https://threejs.org) + [react-force-graph-3d](https://github.com/vasturiano/react-force-graph) |
+| 3D visualization | [Three.js](https://threejs.org) + [React Three Fiber](https://github.com/pmndrs/react-three-fiber) |
 | Code editor | [Monaco Editor](https://microsoft.github.io/monaco-editor/) |
 | Backend | [FastAPI](https://fastapi.tiangolo.com) + [Uvicorn](https://www.uvicorn.org) |
 | Parsing | [tree-sitter](https://tree-sitter.github.io) + Python `ast` |
@@ -339,9 +348,9 @@ New releases are shipped when they're ready rather than on a fixed schedule. The
 Contributions are welcome. If you're adding a parser for a new language or fixing a graph bug, open a PR. If you're unsure whether something fits, open an issue first.
 
 ```bash
-# Backend (hot-reload)
+# Backend (hot-reload). The window expects it on this port
 cd server
-uvicorn main:app --reload --port 8765
+uvicorn main:app --reload --port 17845
 
 # Frontend
 cd client
